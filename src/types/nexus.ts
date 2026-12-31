@@ -271,6 +271,32 @@ export interface AgentAction {
   recordId?: string;
 }
 
+export interface AgentConfirmationPayload {
+  tool: string;
+  prompt: string;
+  args: Record<string, any>;
+}
+
+export interface ProactiveSuggestion {
+  id: string;
+  type: 'revision' | 'deadline' | 'goal' | 'task' | 'milestone' | 'followup';
+  title: string;
+  detail: string;
+  route: string;
+  priority: 'low' | 'medium' | 'high';
+}
+
+export interface AgentMemoryItem {
+  id: string;
+  category: 'profile' | 'activity' | 'conversation';
+  memory_key: string;
+  content: string;
+  source: string;
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface MentorMessage {
   id: string;
   conversation_id: string;

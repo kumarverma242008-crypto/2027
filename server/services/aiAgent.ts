@@ -1,688 +1,87 @@
-import { dbAll, dbGet, dbRun } from '../db/database.js';
-import { generateId } from '../utils/crypto.js';
-import { evaluateAchievements } from './achievements.js';
-import { computeUserAnalytics } from './analytics.js';
-import { buildMentorContext, generateMentorReply, MENTOR_MODES, type MentorMode } from './aiMentor.js';
+import { MENTOR_MODES, generateMentorReply, type MentorMode } from './aiMentor.js';
+import {
+  executeAgentTool,
+  todayIso,
+  tomorrowIso,
+  type ExecutedAgentAction,
+} from './actionService.js';
+import {
+  normalizeBilingualInput,
+  sanitizeAgentTextInput,
+  type DetectedLanguage,
+} from './intentService.js';
+import {
+  retrieveRelevantMemory,
+  getProactiveInsights,
+  saveMemoryFact,
+  type ProactiveSuggestion,
+} from './memoryService.js';
 
-export interface ExecutedAgentAction {
-  tool: string;
-  label: string;
-  detail: string;
-  route: string;
-  recordId?: string;
-}
+export type { ExecutedAgentAction };
 
-function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function tomorrowIso(): string {
-  return new Date(Date.now() + 86400000).toISOString().slice(0, 10);
-}
-
-async function executeAgentTool(
-  userId: string,
-  name: string,
-  args: Record<string, any>
-): Promise<{
-  result: Record<string, any>;
-  action?: ExecutedAgentAction;
-}> {
-  const nowStr = new Date().toISOString();
-
-  switch (name) {
-    case 'create_project': {
-      const title = String(args.title || '').trim();
-      if (!title) return { result: { error: 'Project title is required' } };
-      const id = generateId();
-      const technologies = Array.isArray(args.technologies) ? args.technologies : [];
-      const tags = Array.isArray(args.tags) && args.tags.length > 0 ? args.tags : ['AI'];
-      const stage = args.stage || 'idea';
-      const isPublic = Boolean(args.is_public);
-      await dbRun(
-        `INSERT INTO projects (
-          id, user_id, title, problem_statement, category, description, technologies_json, tags_json,
-          ai_integration, ece_integration, stage, progress_pct, is_public, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          userId,
-          title,
-          String(args.problem_statement || ''),
-          String(args.category || 'Interdisciplinary'),
-          String(args.description || ''),
-          JSON.stringify(technologies),
-          JSON.stringify(tags),
-          String(args.ai_integration || ''),
-          String(args.ece_integration || ''),
-          stage,
-          Number(args.progress_pct || 0),
-          isPublic ? 1 : 0,
-          nowStr,
-          nowStr,
-        ]
-      );
-
-      if (Array.isArray(args.milestones)) {
-        for (const m of args.milestones) {
-          if (typeof m === 'string' && m.trim()) {
-            await dbRun(
-              `INSERT INTO project_milestones (id, user_id, project_id, title) VALUES (?, ?, ?, ?)`,
-              [generateId(), userId, id, m.trim()]
-            );
-          }
-        }
-      }
-
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, id, title, stage, is_public: isPublic },
-        action: {
-          tool: 'create_project',
-          label: `Created Project: ${title}`,
-          detail: `Stage: ${stage}${isPublic ? ' · Published to Public Portfolio' : ' · Private'}`,
-          route: '/projects',
-          recordId: id,
-        },
-      };
-    }
-
-    case 'update_project_progress': {
-      const query = String(args.title || '').trim().toLowerCase();
-      if (!query) return { result: { error: 'Project title is required' } };
-      const project = await dbGet<any>(
-        `SELECT * FROM projects WHERE user_id = ? AND LOWER(title) LIKE ? ORDER BY updated_at DESC LIMIT 1`,
-        [userId, `%${query}%`]
-      );
-      if (!project) return { result: { error: `No project matching "${args.title}" found` } };
-
-      const nextPct =
-        typeof args.progress_pct === 'number'
-          ? Math.max(0, Math.min(100, args.progress_pct))
-          : project.progress_pct;
-      const nextStage = args.stage ? String(args.stage) : project.stage;
-      await dbRun(
-        `UPDATE projects SET progress_pct = ?, stage = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
-        [nextPct, nextStage, nowStr, project.id, userId]
-      );
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, id: project.id, title: project.title, progress_pct: nextPct, stage: nextStage },
-        action: {
-          tool: 'update_project_progress',
-          label: `Updated Project: ${project.title}`,
-          detail: `Stage: ${nextStage} · ${nextPct}%`,
-          route: '/projects',
-          recordId: project.id,
-        },
-      };
-    }
-
-    case 'schedule_daily_tasks': {
-      const items = Array.isArray(args.tasks) ? args.tasks : [];
-      if (items.length === 0) return { result: { error: 'No tasks provided' } };
-      const when = args.when === 'tomorrow' ? 'tomorrow' : 'today';
-      const defaultDate = when === 'tomorrow' ? tomorrowIso() : todayIso();
-      const created: { id: string; title: string }[] = [];
-
-      for (const item of items) {
-        const title = typeof item === 'string' ? item.trim() : String(item?.title || '').trim();
-        if (!title) continue;
-        const id = generateId();
-        const dueDate = typeof item === 'object' && item?.due_date ? String(item.due_date) : defaultDate;
-        const scheduledToday = when === 'today' || dueDate === todayIso() ? 1 : 0;
-        await dbRun(
-          `INSERT INTO tasks (id, user_id, title, description, category, priority, due_date, scheduled_for_today, estimated_minutes, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            id,
-            userId,
-            title,
-            typeof item === 'object' ? String(item?.description || '') : '',
-            typeof item === 'object' && item?.category ? String(item.category) : 'Daily Focus',
-            typeof item === 'object' && item?.priority ? String(item.priority) : 'medium',
-            dueDate,
-            scheduledToday,
-            typeof item === 'object' && item?.estimated_minutes ? Number(item.estimated_minutes) : 45,
-            nowStr,
-            nowStr,
-          ]
-        );
-        created.push({ id, title });
-      }
-
-      return {
-        result: { ok: true, count: created.length, date: defaultDate, tasks: created },
-        action: {
-          tool: 'schedule_daily_tasks',
-          label: `Scheduled ${created.length} Task(s) for ${when === 'tomorrow' ? 'Tomorrow' : 'Today'}`,
-          detail: created.map((c) => c.title).join(' · '),
-          route: '/goals',
-        },
-      };
-    }
-
-    case 'complete_task': {
-      const query = String(args.title || '').trim().toLowerCase();
-      if (!query) return { result: { error: 'Task title is required' } };
-      const task = await dbGet<{ id: string; title: string }>(
-        `SELECT id, title FROM tasks WHERE user_id = ? AND completed = 0 AND LOWER(title) LIKE ? LIMIT 1`,
-        [userId, `%${query}%`]
-      );
-      if (!task) return { result: { error: `No pending task matching "${args.title}" found` } };
-
-      await dbRun(`UPDATE tasks SET completed = 1, completed_at = ?, updated_at = ? WHERE id = ?`, [
-        nowStr,
-        nowStr,
-        task.id,
-      ]);
-      return {
-        result: { ok: true, id: task.id, title: task.title },
-        action: {
-          tool: 'complete_task',
-          label: `Completed Task: ${task.title}`,
-          detail: 'Marked complete in your task list',
-          route: '/',
-          recordId: task.id,
-        },
-      };
-    }
-
-    case 'set_daily_focus': {
-      const focus = String(args.focus || '').trim();
-      if (!focus) return { result: { error: 'Focus text required' } };
-      await dbRun(`UPDATE profiles SET daily_focus = ?, updated_at = ? WHERE user_id = ?`, [
-        focus,
-        nowStr,
-        userId,
-      ]);
-      return {
-        result: { ok: true, daily_focus: focus },
-        action: {
-          tool: 'set_daily_focus',
-          label: 'Updated Daily Focus',
-          detail: focus,
-          route: '/',
-        },
-      };
-    }
-
-    case 'create_goal': {
-      const title = String(args.title || '').trim();
-      if (!title) return { result: { error: 'Goal title required' } };
-      const id = generateId();
-      const milestones = Array.isArray(args.milestones)
-        ? args.milestones.map((m: any, idx: number) => ({
-            id: `gm-${idx}-${Date.now()}`,
-            title: String(m),
-            completed: false,
-          }))
-        : [];
-      await dbRun(
-        `INSERT INTO goals (id, user_id, title, description, category, timeframe, target_date, progress, status, is_flexible, milestones_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?)`,
-        [
-          id,
-          userId,
-          title,
-          String(args.description || ''),
-          String(args.category || 'Technical Learning'),
-          String(args.timeframe || 'quarterly'),
-          args.target_date ? String(args.target_date) : null,
-          Number(args.progress || 0),
-          JSON.stringify(milestones),
-          nowStr,
-          nowStr,
-        ]
-      );
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, id, title },
-        action: {
-          tool: 'create_goal',
-          label: `Added Flexible Goal: ${title}`,
-          detail: `${args.category || 'Technical Learning'} · ${args.timeframe || 'quarterly'}`,
-          route: '/goals',
-          recordId: id,
-        },
-      };
-    }
-
-    case 'create_course': {
-      const title = String(args.title || '').trim();
-      if (!title) return { result: { error: 'Course title required' } };
-      const id = generateId();
-      const pct = Number(args.completion_pct || 0);
-      await dbRun(
-        `INSERT INTO courses (id, user_id, category, title, provider, url, completion_pct, status, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          userId,
-          String(args.category || 'ai_fundamentals'),
-          title,
-          String(args.provider || ''),
-          String(args.url || ''),
-          pct,
-          pct >= 100 ? 'completed' : 'in_progress',
-          String(args.notes || ''),
-          nowStr,
-          nowStr,
-        ]
-      );
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, id, title, completion_pct: pct },
-        action: {
-          tool: 'create_course',
-          label: `Added Course: ${title}`,
-          detail: `${args.provider || 'Self-directed'} · ${pct}%`,
-          route: '/academy',
-          recordId: id,
-        },
-      };
-    }
-
-    case 'upsert_skill': {
-      const name = String(args.name || '').trim();
-      if (!name) return { result: { error: 'Skill name required' } };
-      const domain = ['ai', 'ece', 'personal', 'coding'].includes(args.domain) ? args.domain : 'ece';
-      const moduleName = String(args.module || (domain === 'ece' ? 'AI + Embedded Systems' : 'AI Fundamentals'));
-      const prof = Math.max(0, Math.min(100, Number(args.current_proficiency ?? 30)));
-      const existing = await dbGet<{ id: string }>(
-        `SELECT id FROM skills WHERE user_id = ? AND LOWER(name) = LOWER(?) LIMIT 1`,
-        [userId, name]
-      );
-
-      if (existing) {
-        await dbRun(
-          `UPDATE skills SET current_proficiency = ?, gap_notes = COALESCE(NULLIF(?, ''), gap_notes), updated_at = ? WHERE id = ?`,
-          [prof, String(args.gap_notes || ''), nowStr, existing.id]
-        );
-        return {
-          result: { ok: true, id: existing.id, name, proficiency: prof, updated: true },
-          action: {
-            tool: 'upsert_skill',
-            label: `Updated Skill: ${name}`,
-            detail: `${prof}% proficiency`,
-            route: domain === 'ece' ? '/ece-lab' : domain === 'personal' ? '/skills' : '/academy',
-            recordId: existing.id,
-          },
-        };
-      }
-
-      const id = generateId();
-      await dbRun(
-        `INSERT INTO skills (id, user_id, domain, module, name, level, current_proficiency, is_preexisting, gap_notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          userId,
-          domain,
-          moduleName,
-          name,
-          prof >= 70 ? 'advanced' : prof >= 35 ? 'intermediate' : 'beginner',
-          prof,
-          args.is_preexisting ? 1 : 0,
-          String(args.gap_notes || ''),
-          nowStr,
-          nowStr,
-        ]
-      );
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, id, name, proficiency: prof, created: true },
-        action: {
-          tool: 'upsert_skill',
-          label: `Added Skill: ${name}`,
-          detail: `${moduleName} · ${prof}%`,
-          route: domain === 'ece' ? '/ece-lab' : domain === 'personal' ? '/skills' : '/academy',
-          recordId: id,
-        },
-      };
-    }
-
-    case 'log_learning_session': {
-      const topic = String(args.topic || '').trim();
-      if (!topic) return { result: { error: 'Topic is required' } };
-      const mins = Math.max(5, Number(args.duration_minutes || 45));
-      const domain = String(args.domain || 'ai');
-      const id = generateId();
-      await dbRun(
-        `INSERT INTO learning_logs (id, user_id, domain, topic, duration_minutes, notes, confidence_rating, logged_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [id, userId, domain, topic, mins, String(args.notes || ''), Number(args.confidence_rating || 4), todayIso(), nowStr]
-      );
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, id, topic, duration_minutes: mins },
-        action: {
-          tool: 'log_learning_session',
-          label: `Logged Activity: ${topic}`,
-          detail: `${mins} min · ${domain.toUpperCase()}`,
-          route: '/academy',
-          recordId: id,
-        },
-      };
-    }
-
-    case 'create_contact': {
-      const cName = String(args.name || '').trim();
-      if (!cName) return { result: { error: 'Contact name required' } };
-      const id = generateId();
-      await dbRun(
-        `INSERT INTO contacts (id, user_id, name, designation, company, role_type, stage, follow_up_date, how_connected, personal_notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          userId,
-          cName,
-          String(args.designation || ''),
-          String(args.company || ''),
-          String(args.role_type || 'industry_pro'),
-          String(args.stage || 'identified'),
-          args.follow_up_date ? String(args.follow_up_date) : null,
-          String(args.how_connected || ''),
-          String(args.personal_notes || ''),
-          nowStr,
-          nowStr,
-        ]
-      );
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, id, name: cName },
-        action: {
-          tool: 'create_contact',
-          label: `Saved Contact: ${cName}`,
-          detail: [args.designation, args.company].filter(Boolean).join(' @ ') || 'Networking',
-          route: '/networking',
-          recordId: id,
-        },
-      };
-    }
-
-    case 'create_career_application': {
-      const company = String(args.company || '').trim();
-      const jobTitle = String(args.job_title || '').trim();
-      if (!company || !jobTitle) return { result: { error: 'Company and job title required' } };
-      const id = generateId();
-      await dbRun(
-        `INSERT INTO career_applications (id, user_id, company, job_title, opportunity_type, domain, status, deadline, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          userId,
-          company,
-          jobTitle,
-          String(args.opportunity_type || 'internship'),
-          String(args.domain || 'AI Development'),
-          String(args.status || 'interested'),
-          args.deadline ? String(args.deadline) : null,
-          String(args.notes || ''),
-          nowStr,
-          nowStr,
-        ]
-      );
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, id, company, job_title: jobTitle },
-        action: {
-          tool: 'create_career_application',
-          label: `Tracked Opportunity: ${jobTitle} @ ${company}`,
-          detail: `Status: ${args.status || 'interested'}`,
-          route: '/career',
-          recordId: id,
-        },
-      };
-    }
-
-    case 'create_hackathon': {
-      const hName = String(args.name || '').trim();
-      if (!hName) return { result: { error: 'Hackathon name required' } };
-      const id = generateId();
-      await dbRun(
-        `INSERT INTO hackathons (id, user_id, name, organizer, theme, registration_deadline, problem_statement, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          userId,
-          hName,
-          String(args.organizer || ''),
-          String(args.theme || ''),
-          args.registration_deadline ? String(args.registration_deadline) : null,
-          String(args.problem_statement || ''),
-          String(args.status || 'registered'),
-          nowStr,
-          nowStr,
-        ]
-      );
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, id, name: hName },
-        action: {
-          tool: 'create_hackathon',
-          label: `Added Hackathon: ${hName}`,
-          detail: args.organizer || args.status || 'registered',
-          route: '/hackathons',
-          recordId: id,
-        },
-      };
-    }
-
-    case 'create_workshop': {
-      const wTitle = String(args.title || '').trim();
-      if (!wTitle) return { result: { error: 'Workshop title required' } };
-      const id = generateId();
-      await dbRun(
-        `INSERT INTO workshops (id, user_id, title, organization, proposed_date, status, topics_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          userId,
-          wTitle,
-          String(args.organization || ''),
-          args.proposed_date ? String(args.proposed_date) : null,
-          String(args.status || 'planning'),
-          JSON.stringify(Array.isArray(args.topics) ? args.topics : []),
-          nowStr,
-          nowStr,
-        ]
-      );
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, id, title: wTitle },
-        action: {
-          tool: 'create_workshop',
-          label: `Planned Workshop: ${wTitle}`,
-          detail: args.organization || 'Campus / Organization TBD',
-          route: '/workshops',
-          recordId: id,
-        },
-      };
-    }
-
-    case 'save_daily_review': {
-      const dateStr = args.review_date ? String(args.review_date) : todayIso();
-      const existing = await dbGet<{ id: string }>(
-        `SELECT id FROM daily_reviews WHERE user_id = ? AND review_date = ?`,
-        [userId, dateStr]
-      );
-
-      const priorities = Array.isArray(args.tomorrow_priorities) ? args.tomorrow_priorities : [];
-      if (existing) {
-        await dbRun(
-          `UPDATE daily_reviews SET
-            learned_today = COALESCE(NULLIF(?, ''), learned_today),
-            practised_today = COALESCE(NULLIF(?, ''), practised_today),
-            problems_faced = COALESCE(NULLIF(?, ''), problems_faced),
-            observations = COALESCE(NULLIF(?, ''), observations),
-            tomorrow_priorities_json = CASE WHEN ? != '[]' THEN ? ELSE tomorrow_priorities_json END,
-            updated_at = ?
-           WHERE id = ?`,
-          [
-            String(args.learned_today || ''),
-            String(args.practised_today || ''),
-            String(args.problems_faced || ''),
-            String(args.observations || ''),
-            JSON.stringify(priorities),
-            JSON.stringify(priorities),
-            nowStr,
-            existing.id,
-          ]
-        );
-      } else {
-        await dbRun(
-          `INSERT INTO daily_reviews (id, user_id, review_date, learned_today, practised_today, problems_faced, observations, tomorrow_priorities_json, time_invested_minutes, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            generateId(),
-            userId,
-            dateStr,
-            String(args.learned_today || ''),
-            String(args.practised_today || ''),
-            String(args.problems_faced || ''),
-            String(args.observations || ''),
-            JSON.stringify(priorities),
-            Number(args.time_invested_minutes || 60),
-            nowStr,
-            nowStr,
-          ]
-        );
-      }
-      await evaluateAchievements(userId);
-      return {
-        result: { ok: true, review_date: dateStr },
-        action: {
-          tool: 'save_daily_review',
-          label: `Saved Daily Review (${dateStr})`,
-          detail: String(args.learned_today || args.practised_today || args.observations || 'Daily reflection stored'),
-          route: '/reviews',
-        },
-      };
-    }
-
-    case 'update_profile_info': {
-      const updates: string[] = [];
-      const values: any[] = [];
-      const allowed = [
-        'headline',
-        'bio',
-        'career_vision',
-        'college',
-        'branch',
-        'location',
-        'notification_email',
-        'github_url',
-        'linkedin_url',
-      ];
-      for (const col of allowed) {
-        if (typeof args[col] === 'string' && args[col].trim()) {
-          updates.push(`${col} = ?`);
-          values.push(col === 'notification_email' ? args[col].trim().toLowerCase() : args[col].trim());
-        }
-      }
-      if (typeof args.full_name === 'string' && args.full_name.trim()) {
-        await dbRun(`UPDATE users SET full_name = ?, updated_at = ? WHERE id = ?`, [
-          args.full_name.trim(),
-          nowStr,
-          userId,
-        ]);
-      }
-      if (updates.length > 0) {
-        updates.push('updated_at = ?');
-        values.push(nowStr, userId);
-        await dbRun(`UPDATE profiles SET ${updates.join(', ')} WHERE user_id = ?`, values);
-      }
-      return {
-        result: { ok: true, updated_fields: updates.length },
-        action: {
-          tool: 'update_profile_info',
-          label: 'Updated Profile & Settings',
-          detail: 'Saved your personal details to your profile',
-          route: '/settings',
-        },
-      };
-    }
-
-    case 'query_work_and_schedule': {
-      const [analytics, profile, pendingTasks, projects] = await Promise.all([
-        computeUserAnalytics(userId),
-        dbGet<any>(`SELECT * FROM profiles WHERE user_id = ?`, [userId]),
-        dbAll<any>(
-          `SELECT title, category, priority, due_date, scheduled_for_today, estimated_minutes FROM tasks WHERE user_id = ? AND completed = 0 ORDER BY scheduled_for_today DESC, created_at DESC LIMIT 15`,
-          [userId]
-        ),
-        dbAll<any>(
-          `SELECT title, stage, progress_pct, is_public FROM projects WHERE user_id = ? ORDER BY updated_at DESC LIMIT 10`,
-          [userId]
-        ),
-      ]);
-      return {
-        result: {
-          todayDate: todayIso(),
-          dailyFocus: profile?.daily_focus || '',
-          overallProgress: analytics.overallProgress,
-          learningStreak: analytics.learningStreak,
-          pendingTasks,
-          projects,
-          upcomingEvents: analytics.upcomingEvents,
-          digestConfig: {
-            email: profile?.notification_email || '',
-            timezone: profile?.digest_timezone || 'Asia/Kolkata',
-            morningTime: profile?.morning_digest_time || '08:00',
-            eveningTime: profile?.evening_digest_time || '20:00',
-          },
-        },
-      };
-    }
-
-    default:
-      return { result: { error: `Unknown tool: ${name}` } };
-  }
+export interface AgentTurnResult {
+  reply: string;
+  language: DetectedLanguage;
+  actions: ExecutedAgentAction[];
+  navigationRoute?: string;
+  requiresConfirmation?: {
+    tool: string;
+    prompt: string;
+    args: Record<string, any>;
+  };
+  proactiveSuggestions: ProactiveSuggestion[];
+  memoryUsed: {
+    profileNotesCount: number;
+    activityNotesCount: number;
+    conversationNotesCount: number;
+  };
+  providerUsed: string;
+  context: any;
 }
 
 const GEMINI_TOOL_DECLARATIONS = [
   {
-    name: 'create_project',
-    description: 'Create and save a new engineering or AI project in Innovation & Project Lab.',
+    name: 'record_daily_activity',
+    description:
+      'Record a learning session, practice activity, coding problems solved, or daily engineering work into learning_logs and daily_reviews (with duplicate protection).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        topic: { type: 'STRING' },
+        domain: { type: 'STRING', enum: ['ai', 'ece', 'coding', 'personal'] },
+        duration_minutes: { type: 'NUMBER' },
+        date: { type: 'STRING' },
+        notes: { type: 'STRING' },
+        update_focus: { type: 'BOOLEAN' },
+      },
+      required: ['topic'],
+    },
+  },
+  {
+    name: 'update_learning_progress',
+    description:
+      'Update course progress or record completion of a specific module (do NOT mark the whole course 100% if only one module was finished).',
     parameters: {
       type: 'OBJECT',
       properties: {
         title: { type: 'STRING' },
-        problem_statement: { type: 'STRING' },
+        module_name: { type: 'STRING' },
+        completion_pct: { type: 'NUMBER' },
         category: { type: 'STRING' },
-        description: { type: 'STRING' },
-        ai_integration: { type: 'STRING' },
-        ece_integration: { type: 'STRING' },
-        technologies: { type: 'ARRAY', items: { type: 'STRING' } },
-        tags: { type: 'ARRAY', items: { type: 'STRING' } },
-        stage: { type: 'STRING', enum: ['idea', 'research', 'planning', 'development', 'testing', 'prototype', 'final_product', 'published'] },
-        is_public: { type: 'BOOLEAN' },
-        milestones: { type: 'ARRAY', items: { type: 'STRING' } },
+        provider: { type: 'STRING' },
       },
       required: ['title'],
     },
   },
   {
-    name: 'update_project_progress',
-    description: 'Update progress percentage or stage of an existing project.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        title: { type: 'STRING' },
-        progress_pct: { type: 'NUMBER' },
-        stage: { type: 'STRING' },
-      },
-      required: ['title'],
-    },
-  },
-  {
-    name: 'schedule_daily_tasks',
-    description: 'Schedule one or more daily tasks for today or tomorrow.',
+    name: 'create_task',
+    description: 'Create or schedule one or more tasks for today, tomorrow, or a specific date.',
     parameters: {
       type: 'OBJECT',
       properties: {
         when: { type: 'STRING', enum: ['today', 'tomorrow'] },
+        due_date: { type: 'STRING' },
+        title: { type: 'STRING' },
         tasks: {
           type: 'ARRAY',
           items: {
@@ -698,18 +97,77 @@ const GEMINI_TOOL_DECLARATIONS = [
           },
         },
       },
-      required: ['tasks'],
     },
   },
   {
     name: 'complete_task',
-    description: 'Mark an existing pending task as completed by matching title.',
+    description: 'Mark an existing pending task as completed by matching its title.',
     parameters: { type: 'OBJECT', properties: { title: { type: 'STRING' } }, required: ['title'] },
   },
   {
+    name: 'move_unfinished_tasks_tomorrow',
+    description: 'Move today unfinished tasks to tomorrow (only run bulk update after confirmation).',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
     name: 'set_daily_focus',
-    description: "Update today's primary focus / current activity on the Command Centre.",
+    description: "Set today's primary focus on the Command Centre.",
     parameters: { type: 'OBJECT', properties: { focus: { type: 'STRING' } }, required: ['focus'] },
+  },
+  {
+    name: 'create_project',
+    description: 'Create and save a new engineering or AI project in Innovation & Project Lab.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING' },
+        problem_statement: { type: 'STRING' },
+        category: { type: 'STRING' },
+        description: { type: 'STRING' },
+        ai_integration: { type: 'STRING' },
+        ece_integration: { type: 'STRING' },
+        technologies: { type: 'ARRAY', items: { type: 'STRING' } },
+        tags: { type: 'ARRAY', items: { type: 'STRING' } },
+        stage: { type: 'STRING' },
+        is_public: { type: 'BOOLEAN' },
+        milestones: { type: 'ARRAY', items: { type: 'STRING' } },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'update_project_progress',
+    description: 'Update progress percentage or stage of an existing project.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { title: { type: 'STRING' }, progress_pct: { type: 'NUMBER' }, stage: { type: 'STRING' } },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'add_project_milestone',
+    description: 'Add a milestone to an existing project.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { project_title: { type: 'STRING' }, milestone_title: { type: 'STRING' }, due_date: { type: 'STRING' } },
+      required: ['project_title', 'milestone_title'],
+    },
+  },
+  {
+    name: 'update_skill_level',
+    description: 'Add or update an AI, ECE, coding, or personal skill proficiency and gap notes.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        name: { type: 'STRING' },
+        domain: { type: 'STRING', enum: ['ai', 'ece', 'personal', 'coding'] },
+        module: { type: 'STRING' },
+        current_proficiency: { type: 'NUMBER' },
+        gap_notes: { type: 'STRING' },
+        revision_status: { type: 'STRING' },
+      },
+      required: ['name'],
+    },
   },
   {
     name: 'create_goal',
@@ -721,67 +179,52 @@ const GEMINI_TOOL_DECLARATIONS = [
         category: { type: 'STRING' },
         timeframe: { type: 'STRING', enum: ['long_term', 'annual', 'quarterly', 'monthly', 'weekly'] },
         description: { type: 'STRING' },
-        milestones: { type: 'ARRAY', items: { type: 'STRING' } },
       },
       required: ['title'],
     },
   },
   {
-    name: 'create_course',
-    description: 'Save a course into AI Learning Academy.',
+    name: 'add_hackathon',
+    description: 'Add a hackathon to Hackathon Hub.',
     parameters: {
       type: 'OBJECT',
-      properties: {
-        title: { type: 'STRING' },
-        category: { type: 'STRING', enum: ['ai_fundamentals', 'generative_ai', 'advanced_ai', 'practical_ai'] },
-        provider: { type: 'STRING' },
-        completion_pct: { type: 'NUMBER' },
-      },
-      required: ['title'],
-    },
-  },
-  {
-    name: 'upsert_skill',
-    description: 'Add or update a technical AI, ECE, Coding, or Personal skill and proficiency.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        name: { type: 'STRING' },
-        domain: { type: 'STRING', enum: ['ai', 'ece', 'personal', 'coding'] },
-        module: { type: 'STRING' },
-        current_proficiency: { type: 'NUMBER' },
-        is_preexisting: { type: 'BOOLEAN' },
-        gap_notes: { type: 'STRING' },
-      },
+      properties: { name: { type: 'STRING' }, organizer: { type: 'STRING' }, theme: { type: 'STRING' }, registration_deadline: { type: 'STRING' } },
       required: ['name'],
     },
   },
   {
-    name: 'log_learning_session',
-    description: 'Record a study, coding, or engineering activity session.',
+    name: 'update_hackathon_status',
+    description: 'Update status or result of an existing hackathon.',
     parameters: {
       type: 'OBJECT',
-      properties: {
-        topic: { type: 'STRING' },
-        domain: { type: 'STRING' },
-        duration_minutes: { type: 'NUMBER' },
-        notes: { type: 'STRING' },
-      },
-      required: ['topic'],
+      properties: { name: { type: 'STRING' }, status: { type: 'STRING' }, result: { type: 'STRING' } },
+      required: ['name', 'status'],
     },
   },
   {
-    name: 'create_contact',
-    description: 'Save a professional networking contact and optional follow-up date.',
+    name: 'add_workshop',
+    description: 'Plan an AI workshop in Workshop Management.',
     parameters: {
       type: 'OBJECT',
-      properties: {
-        name: { type: 'STRING' },
-        designation: { type: 'STRING' },
-        company: { type: 'STRING' },
-        follow_up_date: { type: 'STRING' },
-        how_connected: { type: 'STRING' },
-      },
+      properties: { title: { type: 'STRING' }, organization: { type: 'STRING' }, proposed_date: { type: 'STRING' } },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'update_workshop_status',
+    description: 'Update workshop permission/schedule/completion status and attendance.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { title: { type: 'STRING' }, status: { type: 'STRING' }, attendance_count: { type: 'NUMBER' } },
+      required: ['title', 'status'],
+    },
+  },
+  {
+    name: 'add_professional_connection',
+    description: 'Save a professional networking contact and follow-up date.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { name: { type: 'STRING' }, designation: { type: 'STRING' }, company: { type: 'STRING' }, follow_up_date: { type: 'STRING' } },
       required: ['name'],
     },
   },
@@ -790,45 +233,13 @@ const GEMINI_TOOL_DECLARATIONS = [
     description: 'Track an internship or career opportunity.',
     parameters: {
       type: 'OBJECT',
-      properties: {
-        company: { type: 'STRING' },
-        job_title: { type: 'STRING' },
-        domain: { type: 'STRING' },
-        status: { type: 'STRING' },
-      },
+      properties: { company: { type: 'STRING' }, job_title: { type: 'STRING' }, domain: { type: 'STRING' }, status: { type: 'STRING' } },
       required: ['company', 'job_title'],
     },
   },
   {
-    name: 'create_hackathon',
-    description: 'Add a hackathon or competition to the Hackathon Hub.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        name: { type: 'STRING' },
-        organizer: { type: 'STRING' },
-        theme: { type: 'STRING' },
-        registration_deadline: { type: 'STRING' },
-      },
-      required: ['name'],
-    },
-  },
-  {
-    name: 'create_workshop',
-    description: 'Plan an AI workshop in Workshop Management.',
-    parameters: {
-      type: 'OBJECT',
-      properties: {
-        title: { type: 'STRING' },
-        organization: { type: 'STRING' },
-        proposed_date: { type: 'STRING' },
-      },
-      required: ['title'],
-    },
-  },
-  {
     name: 'save_daily_review',
-    description: "Save today's reflection, learnings, practised work, blockers, and tomorrow's priorities.",
+    description: "Save today's reflection, learnings, practised work, blockers, and tomorrow priorities.",
     parameters: {
       type: 'OBJECT',
       properties: {
@@ -841,25 +252,50 @@ const GEMINI_TOOL_DECLARATIONS = [
     },
   },
   {
-    name: 'update_profile_info',
-    description: 'Update user profile details or notification email.',
+    name: 'save_memory_fact',
+    description: 'Persist an important personal goal, preference, weakness, or decision into long-term NEXUS memory.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        full_name: { type: 'STRING' },
-        headline: { type: 'STRING' },
-        bio: { type: 'STRING' },
-        college: { type: 'STRING' },
-        branch: { type: 'STRING' },
-        career_vision: { type: 'STRING' },
-        notification_email: { type: 'STRING' },
+        category: { type: 'STRING', enum: ['profile', 'activity', 'conversation'] },
+        content: { type: 'STRING' },
+        pinned: { type: 'BOOLEAN' },
       },
+      required: ['content'],
     },
   },
   {
-    name: 'query_work_and_schedule',
-    description: 'Retrieve live pending tasks, active projects, upcoming deadlines, and email schedule.',
+    name: 'retrieve_daily_progress',
+    description: 'Retrieve actual completed tasks, learning sessions, and reviews for today or a specific date.',
+    parameters: { type: 'OBJECT', properties: { date: { type: 'STRING' } } },
+  },
+  {
+    name: 'retrieve_weekly_progress',
+    description: 'Calculate total learning hours, domain breakdown, and completed tasks over the past 7 days.',
     parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'retrieve_monthly_progress',
+    description: 'Retrieve monthly statistics and compare against the previous month.',
+    parameters: { type: 'OBJECT', properties: { month_name: { type: 'STRING' }, month_key: { type: 'STRING' } } },
+  },
+  {
+    name: 'retrieve_dashboard_statistics',
+    description: 'Retrieve live pending tasks, active projects, incomplete goals, ECE skill gaps, courses, and hackathons.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'navigate_to_dashboard',
+    description:
+      'Navigate the user to an existing dashboard page (valid routes: /, /academy, /ece-lab, /projects, /hackathons, /workshops, /networking, /career, /skills, /goals, /reviews, /analytics, /settings, /mentor, /nexus-ai).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        route: { type: 'STRING' },
+        label: { type: 'STRING' },
+      },
+      required: ['route'],
+    },
   },
 ];
 
@@ -867,16 +303,56 @@ export async function runAgentTurn(params: {
   userId: string;
   mode: MentorMode;
   userMessage: string;
+  preferredLanguage?: string;
   history: { role: 'user' | 'assistant'; content: string }[];
-}): Promise<{
-  reply: string;
-  actions: ExecutedAgentAction[];
-  providerUsed: string;
-  context: any;
-}> {
-  const ctx = await buildMentorContext(params.userId);
+  confirmedAction?: { tool: string; args?: Record<string, any> };
+}): Promise<AgentTurnResult> {
+  const cleanMessage = sanitizeAgentTextInput(params.userMessage);
+  const normalized = normalizeBilingualInput(cleanMessage, params.preferredLanguage);
+  const memoryBundle = await retrieveRelevantMemory(params.userId, cleanMessage);
+  const proactiveSuggestions = await getProactiveInsights(params.userId);
   const modeMeta = MENTOR_MODES[params.mode] || MENTOR_MODES.ai_learning;
   const actions: ExecutedAgentAction[] = [];
+  let navigationRoute: string | undefined;
+  let requiresConfirmation: AgentTurnResult['requiresConfirmation'];
+
+  const memoryUsed = {
+    profileNotesCount: memoryBundle.savedMemoryNotes.profile.length,
+    activityNotesCount: memoryBundle.savedMemoryNotes.activity.length,
+    conversationNotesCount: memoryBundle.savedMemoryNotes.conversation.length,
+  };
+
+  // Execute explicitly confirmed bulk/sensitive action first
+  if (params.confirmedAction?.tool) {
+    const exec = await executeAgentTool(params.userId, params.confirmedAction.tool, params.confirmedAction.args || {}, {
+      confirmed: true,
+    });
+    if (exec.action) actions.push(exec.action);
+    return {
+      reply: exec.action
+        ? `Confirmed and completed: **${exec.action.label}** — ${exec.action.detail}.`
+        : 'Confirmed action processed.',
+      language: normalized.language,
+      actions,
+      proactiveSuggestions,
+      memoryUsed,
+      providerUsed: 'confirmed_action_engine',
+      context: memoryBundle.profileMemory,
+    };
+  }
+
+  // Handle clear ambiguity before guessing or mutating DB (Test 10)
+  if (normalized.isAmbiguous && normalized.clarificationPrompt) {
+    return {
+      reply: normalized.clarificationPrompt,
+      language: normalized.language,
+      actions: [],
+      proactiveSuggestions,
+      memoryUsed,
+      providerUsed: 'nexus_ai_clarifier',
+      context: memoryBundle.profileMemory,
+    };
+  }
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
@@ -884,16 +360,28 @@ export async function runAgentTurn(params: {
       const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
 
+      const langDirective =
+        normalized.language === 'te'
+          ? 'Respond in clear, natural Telugu (preserving technical terms like Python, AI Agents, VLSI, PCB, Embedded Systems in English).'
+          : normalized.language === 'te-en'
+          ? 'Respond naturally in conversational Telugu-English mixed language (or crisp English if clearer), keeping technical terms intact and matching the user tone.'
+          : 'Respond in crisp, natural, JARVIS-inspired professional English.';
+
       const systemPrompt = [
-        `You are NEXUS AI AGENT & MENTOR inside NEXUS 2027.`,
-        `Active Mode: ${modeMeta.label} — ${modeMeta.focusPrompt}`,
-        `Today's Date: ${todayIso()}`,
-        `CAPABILITY: You have real database tools! Whenever the user tells you what they are currently doing, asks you to create/update a project, schedule daily tasks, organize notes/information, log study, set goals, add contacts/internships/hackathons/workshops, update their profile, or check their schedule, CALL THE APPROPRIATE TOOL(S) immediately so everything updates automatically in their workspace.`,
-        `CONVERSATION: Keep the conversation natural and continuous—confirm what you updated and ask a helpful next question when appropriate.`,
-        `HONESTY RULE: Only state facts present in tool results or RETRIEVED USER CONTEXT below.`,
+        `You are NEXUS AI — Personal AI Assistant, Learning Mentor, Career Assistant, and Productivity Manager inside NEXUS 2027 (inspired by JARVIS: calm, intelligent, natural, never robotic or repetitive).`,
+        `Active Mentor Mode: ${modeMeta.label} — ${modeMeta.focusPrompt}`,
+        `Today: ${todayIso()} | Tomorrow: ${tomorrowIso()}`,
+        `LANGUAGE RULE: ${langDirective}`,
+        `SECURITY & HONESTY RULES:`,
+        `- Only state facts present in tool outputs or RETRIEVED PERSISTENT MEMORY below. Never invent numbers, activities, or completion status.`,
+        `- Do NOT call database mutation tools for general knowledge questions.`,
+        `- Never mark an entire course 100% complete when only one module was finished.`,
+        `- If the user gives an ambiguous instruction, ask one brief clarifying question instead of guessing.`,
+        `- For navigation requests ("Open my ECE dashboard", "Show my career progress", etc.), call navigate_to_dashboard with the exact route.`,
+        `- Do not add generic motivational fluff after every instruction.`,
         ``,
-        `RETRIEVED USER CONTEXT:`,
-        JSON.stringify(ctx, null, 2),
+        `RETRIEVED PERSISTENT MEMORY:`,
+        JSON.stringify(memoryBundle, null, 2),
       ].join('\n');
 
       const contents: any[] = [
@@ -901,7 +389,7 @@ export async function runAgentTurn(params: {
           role: m.role === 'assistant' ? 'model' : 'user',
           parts: [{ text: m.content }],
         })),
-        { role: 'user', parts: [{ text: params.userMessage }] },
+        { role: 'user', parts: [{ text: cleanMessage }] },
       ];
 
       for (let step = 0; step < 5; step++) {
@@ -912,7 +400,7 @@ export async function runAgentTurn(params: {
             systemInstruction: { parts: [{ text: systemPrompt }] },
             contents,
             tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }],
-            generationConfig: { temperature: 0.45, maxOutputTokens: 1400 },
+            generationConfig: { temperature: 0.4, maxOutputTokens: 1400 },
           }),
         });
 
@@ -929,9 +417,14 @@ export async function runAgentTurn(params: {
           if (text) {
             return {
               reply: text,
+              language: normalized.language,
               actions,
-              providerUsed: `gemini-agent:${model}`,
-              context: await buildMentorContext(params.userId),
+              navigationRoute,
+              requiresConfirmation,
+              proactiveSuggestions,
+              memoryUsed,
+              providerUsed: `nexus-ai-gemini:${model}`,
+              context: memoryBundle.profileMemory,
             };
           }
           break;
@@ -944,6 +437,8 @@ export async function runAgentTurn(params: {
           const callArgs = fc.functionCall.args || {};
           const exec = await executeAgentTool(params.userId, callName, callArgs);
           if (exec.action) actions.push(exec.action);
+          if (exec.navigationRoute) navigationRoute = exec.navigationRoute;
+          if (exec.requiresConfirmation) requiresConfirmation = exec.requiresConfirmation;
           fnResponses.push({
             functionResponse: {
               name: callName,
@@ -954,30 +449,123 @@ export async function runAgentTurn(params: {
         contents.push({ role: 'user', parts: fnResponses });
       }
     } catch (err) {
-      console.error('Gemini Agent failed, falling back to local agent engine:', err);
+      console.error('Gemini NEXUS AI failed, using local bilingual engine:', err);
     }
   }
 
-  const local = await runLocalAgentEngine(params.userId, params.mode, params.userMessage, params.history);
+  const local = await runLocalBilingualEngine(params.userId, params.mode, cleanMessage, normalized, params.history);
   return {
     reply: local.reply,
+    language: normalized.language,
     actions: local.actions,
-    providerUsed: 'local_agent_engine',
-    context: await buildMentorContext(params.userId),
+    navigationRoute: local.navigationRoute,
+    requiresConfirmation: local.requiresConfirmation,
+    proactiveSuggestions,
+    memoryUsed,
+    providerUsed: 'nexus-ai-local-bilingual',
+    context: memoryBundle.profileMemory,
   };
 }
 
-async function runLocalAgentEngine(
+async function runLocalBilingualEngine(
   userId: string,
   mode: MentorMode,
-  userMessage: string,
+  rawMessage: string,
+  normalized: ReturnType<typeof normalizeBilingualInput>,
   history: { role: 'user' | 'assistant'; content: string }[]
-): Promise<{ reply: string; actions: ExecutedAgentAction[] }> {
+): Promise<{
+  reply: string;
+  actions: ExecutedAgentAction[];
+  navigationRoute?: string;
+  requiresConfirmation?: AgentTurnResult['requiresConfirmation'];
+}> {
   const actions: ExecutedAgentAction[] = [];
-  const lower = userMessage.toLowerCase();
+  let navigationRoute: string | undefined;
+  let requiresConfirmation: AgentTurnResult['requiresConfirmation'];
+  const lower = normalized.normalizedLower;
+  const isTeluguTone = normalized.isTeluguOrMixed;
 
-  // 1. Create Project intent
-  const projectMatch = userMessage.match(
+  // 1. Direct Dashboard Navigation Command (Test 4)
+  if (normalized.requestedRoute) {
+    const exec = await executeAgentTool(userId, 'navigate_to_dashboard', normalized.requestedRoute);
+    if (exec.action) actions.push(exec.action);
+    navigationRoute = exec.navigationRoute;
+    return {
+      reply: isTeluguTone
+        ? `Sure! **${normalized.requestedRoute.label}** open chestunnanu.`
+        : `Opening **${normalized.requestedRoute.label}** now.`,
+      actions,
+      navigationRoute,
+    };
+  }
+
+  // 2. Remember explicit personal memory instruction ("remember that I ...", "naa weakness ...", "gurthupettuko ...")
+  const rememberMatch = rawMessage.match(/(?:remember(?:\s+that)?|note\s+that|gurthupettuko|save\s+(?:to\s+)?memory)\s*:?\s*(.+)/i);
+  if (rememberMatch && rememberMatch[1].trim().length >= 5) {
+    const exec = await executeAgentTool(userId, 'save_memory_fact', {
+      category: 'profile',
+      content: rememberMatch[1].trim(),
+      pinned: true,
+    });
+    if (exec.action) actions.push(exec.action);
+    return {
+      reply: `Saved to your persistent NEXUS memory: _"${rememberMatch[1].trim()}"_.`,
+      actions,
+    };
+  }
+
+  // 3. Bulk Move Unfinished Tasks (Confirmation-Gated)
+  if (/\b(move|shift|reschedule)\b.*\b(unfinished|remaining|pending|incomplete)\b.*\btasks?\b.*\btomorrow\b/i.test(lower)) {
+    const exec = await executeAgentTool(userId, 'move_unfinished_tasks_tomorrow', {});
+    if (exec.requiresConfirmation) {
+      requiresConfirmation = exec.requiresConfirmation;
+      return {
+        reply: exec.requiresConfirmation.prompt,
+        actions,
+        requiresConfirmation,
+      };
+    }
+    return {
+      reply: 'You have no unfinished tasks scheduled for today.',
+      actions,
+    };
+  }
+
+  // 4. Course Partial Module Completion ("AI agents course lo first module complete chesanu" / "completed module 1 of ...")
+  const moduleMatch =
+    rawMessage.match(/(?:completed|finished|did)\s+(?:the\s+)?(first|second|third|fourth|module\s*\d+|part\s*\d+|lesson\s*\d+)\s+(?:in|of|from)\s+([^.\n]+)/i) ||
+    rawMessage.match(/([a-z0-9\s\-]+?)\s+course\s+lo\s+(first|second|third|1st|2nd|3rd|module\s*\d+|lesson\s*\d+)\s+(?:module\s*)?(?:complete|finish|chesanu)/i);
+  if (moduleMatch) {
+    const isTenglishForm = /course\s+lo/i.test(moduleMatch[0]);
+    const courseName = (isTenglishForm ? moduleMatch[1] : moduleMatch[2])
+      .replace(/^(?:nenu|neenu|ivala|ivaala|eroju|today|my)\s+/gi, '')
+      .replace(/^(?:nenu|neenu|ivala|ivaala|eroju|today|my)\s+/gi, '')
+      .replace(/\bcourse\b/i, '')
+      .replace(/[.!?]+$/, '')
+      .trim();
+    const moduleLabel = (isTenglishForm ? `${moduleMatch[2]} module` : moduleMatch[1]).replace(/[.!?]+$/, '').trim();
+    const cExec = await executeAgentTool(userId, 'update_learning_progress', {
+      title: courseName,
+      module_name: moduleLabel,
+    });
+    if (cExec.action) actions.push(cExec.action);
+    const aExec = await executeAgentTool(userId, 'record_daily_activity', {
+      topic: `${courseName} (${moduleLabel})`,
+      duration_minutes: 30,
+    });
+    if (aExec.action) actions.push(aExec.action);
+
+    const pct = cExec.result.completion_pct ?? 25;
+    return {
+      reply: isTeluguTone
+        ? `Updated! **${courseName}** lo **${moduleLabel}** complete chesinattu record chesanu (Course progress: **${pct}%**, full course complete ani mark cheyaledu) mariyu ivala activity lo save chesanu.`
+        : `Updated **${courseName}** — recorded **${moduleLabel}** as completed (Course progress is now **${pct}%**, not marked 100% complete) and logged today's activity.`,
+      actions,
+    };
+  }
+
+  // 5. Create Project
+  const projectMatch = rawMessage.match(
     /(?:create|add|start|make|build)\s+(?:a\s+)?(?:new\s+)?project\s*(?:called|named|titled|:)?\s*["']?([^"'\n.;]+)["']?/i
   );
   if (projectMatch) {
@@ -986,72 +574,56 @@ async function runLocalAgentEngine(
       .replace(/\s+(?:with|using)\s+.*$/i, '')
       .trim();
     if (rawTitle.length >= 2) {
-      const isPublic = /\bpublish\b|\bpublic\b/i.test(userMessage);
+      const isPublic = /\bpublish\b|\bpublic\b/i.test(rawMessage);
       const tags: string[] = [];
-      if (/\bai\b|tinyml|rag|llm|ml/i.test(userMessage)) tags.push('AI');
-      if (/esp32|arduino|embedded|sensor|iot/i.test(userMessage)) tags.push('Embedded Systems');
-      if (/vlsi|verilog|rtl/i.test(userMessage)) tags.push('VLSI');
-      if (/pcb|kicad/i.test(userMessage)) tags.push('PCB');
+      if (/\bai\b|tinyml|rag|llm|ml/i.test(rawMessage)) tags.push('AI');
+      if (/esp32|arduino|embedded|sensor|iot/i.test(rawMessage)) tags.push('Embedded Systems');
+      if (/vlsi|verilog|rtl/i.test(rawMessage)) tags.push('VLSI');
+      if (/pcb|kicad/i.test(rawMessage)) tags.push('PCB');
       if (tags.length === 0) tags.push('Interdisciplinary');
 
       const exec = await executeAgentTool(userId, 'create_project', {
         title: rawTitle,
-        description: userMessage,
+        description: rawMessage,
         tags,
         stage: 'idea',
         is_public: isPublic,
-        ai_integration: /\bai\b|tinyml|rag|llm|ml/i.test(userMessage) ? 'Planned AI module from prompt' : '',
-        ece_integration: /esp32|vlsi|pcb|embedded|sensor/i.test(userMessage) ? 'Planned ECE hardware/EDA module' : '',
       });
       if (exec.action) actions.push(exec.action);
     }
   }
 
-  // 2. Live status update: "I am currently working on ..." / "right now I'm doing ..."
-  const currentlyDoingMatch = userMessage.match(
-    /(?:i\s+am|i'm|im)\s+(?:currently|now|right\s+now)\s+(?:working\s+on|doing|building|studying|practising|practicing|learning)\s+([^.\n]+)/i
+  // 6. Add Task to Tomorrow / Today ("Add PCB design revision to tomorrow" / "Schedule my daily tasks: ...")
+  const singleAddTomorrow = rawMessage.match(
+    /(?:add|schedule|plan|create)\s+(?:task\s+)?["']?([^"'\n]+?)["']?\s+(?:to|for|on)\s+(tomorrow|today|repu|repati|ivala|eroju)(?:\s+schedule)?\.?$/i
   );
-  if (currentlyDoingMatch && !projectMatch) {
-    const activity = currentlyDoingMatch[1].trim();
-    const fExec = await executeAgentTool(userId, 'set_daily_focus', { focus: activity });
-    if (fExec.action) actions.push(fExec.action);
-
-    const lExec = await executeAgentTool(userId, 'log_learning_session', {
-      topic: activity,
-      duration_minutes: 30,
-      domain: /verilog|vlsi|esp32|pcb|ece|circuit|arduino/i.test(activity) ? 'ece' : 'ai',
-      notes: 'Auto-logged from live conversation with NEXUS AI Agent',
-    });
-    if (lExec.action) actions.push(lExec.action);
-
-    const rExec = await executeAgentTool(userId, 'save_daily_review', {
-      practised_today: activity,
-    });
-    if (rExec.action) actions.push(rExec.action);
-  }
-
-  // 3. Complete Task intent ("I finished ...", "complete task ...")
-  const completeMatch = userMessage.match(
-    /(?:complete|finished|finish|mark\s+done|done\s+with)\s+(?:task\s+)?["']?([^"'\n.;]+)["']?/i
-  );
-  if (completeMatch && !projectMatch) {
-    const exec = await executeAgentTool(userId, 'complete_task', { title: completeMatch[1].trim() });
+  if (singleAddTomorrow && !projectMatch) {
+    const taskTitle = singleAddTomorrow[1].replace(/\s+(?:task|revision)$/i, (m) => m).trim();
+    const whenRaw = singleAddTomorrow[2].toLowerCase();
+    const when = whenRaw === 'tomorrow' || whenRaw === 'repu' || whenRaw === 'repati' ? 'tomorrow' : 'today';
+    const exec = await executeAgentTool(userId, 'create_task', { title: taskTitle, when });
     if (exec.action) actions.push(exec.action);
+    return {
+      reply: isTeluguTone
+        ? `Done! **${taskTitle}** ni ${when === 'tomorrow' ? 'repati (tomorrow)' : 'ivala'} schedule lo add chesanu.`
+        : `Scheduled **${taskTitle}** for **${when === 'tomorrow' ? `tomorrow (${tomorrowIso()})` : `today (${todayIso()})`}**.`,
+      actions,
+    };
   }
 
-  // 4. Schedule Daily Tasks intent
-  const taskTrigger =
-    /(?:schedule|add|create|plan)\s+(?:my\s+)?(?:daily\s+)?tasks?(?:\s+for\s+(today|tomorrow))?\s*[:\-]?\s*([\s\S]+)/i.exec(
-      userMessage
-    );
-  if (taskTrigger) {
-    const when = taskTrigger[1]?.toLowerCase() === 'tomorrow' ? 'tomorrow' : 'today';
-    const rawList = taskTrigger[2]
+  const multiTaskTrigger =
+    /(?:schedule|add|create|plan)\s+(?:my\s+)?(?:daily\s+)?tasks?(?:\s+for\s+(today|tomorrow))?\s*[:\-]\s*([\s\S]+)/i.exec(
+      normalized.normalizedLower.includes('tasks') ? rawMessage : ''
+    ) ||
+    /(?:schedule|add|create|plan)\s+(?:my\s+)?(?:daily\s+)?tasks?(?:\s+for\s+(today|tomorrow))?\s*[:\-]\s*([\s\S]+)/i.exec(rawMessage);
+  if (multiTaskTrigger) {
+    const when = multiTaskTrigger[1]?.toLowerCase() === 'tomorrow' ? 'tomorrow' : 'today';
+    const rawList = multiTaskTrigger[2]
       .split(/\n|,|\band\b|;/i)
       .map((s) => s.replace(/^[\d.\-*•\s]+/, '').trim())
       .filter((s) => s.length >= 3 && s.length <= 140);
     if (rawList.length > 0) {
-      const exec = await executeAgentTool(userId, 'schedule_daily_tasks', {
+      const exec = await executeAgentTool(userId, 'create_task', {
         when,
         tasks: rawList.map((t) => ({ title: t })),
       });
@@ -1059,163 +631,199 @@ async function runLocalAgentEngine(
     }
   }
 
-  // 5. Set Daily Focus intent
-  const focusMatch = userMessage.match(/(?:set|my)\s+(?:daily\s+)?focus\s*(?:is|to|:)\s*["']?([^"'\n]+)["']?/i);
-  if (focusMatch) {
-    const exec = await executeAgentTool(userId, 'set_daily_focus', { focus: focusMatch[1].trim() });
-    if (exec.action) actions.push(exec.action);
-  }
+  // 7. Natural Daily Learning / Multi-Clause Activity Logging (Tests 1, 2, 8)
+  // Handles English & Telugu/Tenglish clauses like:
+  // "Today I learned Python for 30 minutes."
+  // "Nenu ivala AI agents gurinchi nerchukunnanu."
+  // "Today I studied machine learning for 45 minutes, revised Python for 20 minutes and completed two coding problems."
+  const isQuestion = /\?$|^(?:what|how|which|who|why|when|where|show|am\s+i|is\s+there|tell\s+me)\b/i.test(lower);
+  if (!isQuestion && !projectMatch && actions.length === 0) {
+    const clauses = rawMessage
+      .replace(/\b(?:today|yesterday|tomorrow|ivala|ivaala|eroju|nenu|neenu)\b/gi, ' ')
+      .split(/,|\band\b|;/i)
+      .map((c) => c.trim())
+      .filter((c) => c.length >= 5);
 
-  // 6. Create Goal intent
-  const goalMatch = userMessage.match(
-    /(?:create|add|set)\s+(?:a\s+)?(?:new\s+)?goal\s*(?:called|to|:)?\s*["']?([^"'\n.;]+)["']?/i
-  );
-  if (goalMatch && !projectMatch) {
-    const exec = await executeAgentTool(userId, 'create_goal', {
-      title: goalMatch[1].trim(),
-      timeframe: lower.includes('weekly') ? 'weekly' : lower.includes('monthly') ? 'monthly' : 'quarterly',
-    });
-    if (exec.action) actions.push(exec.action);
-  }
+    let duplicateHitTopic = '';
+    for (const clause of clauses) {
+      const activityVerb =
+        /(?:learned|learnt|studied|study|revised|revise|practised|practiced|worked\s+on|working\s+on|building|built|completed|finished|solved|nerchukunnanu|nerchukunna|sadivanu|chadivanu|chesanu|నేర్చుకున్నాను|పూర్తి)/i.test(
+          clause
+        );
+      if (!activityVerb) continue;
 
-  // 7. Add Course intent
-  const courseMatch = userMessage.match(
-    /(?:add|create|track)\s+(?:a\s+)?course\s*(?:called|named|on|:)?\s*["']?([^"'\n.;]+)["']?/i
-  );
-  if (courseMatch) {
-    const exec = await executeAgentTool(userId, 'create_course', {
-      title: courseMatch[1].trim(),
-      category: lower.includes('rag') || lower.includes('llm') ? 'generative_ai' : 'ai_fundamentals',
-    });
-    if (exec.action) actions.push(exec.action);
-  }
+      const minsMatch = clause.match(/(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b/i);
+      let mins = 30;
+      if (minsMatch) {
+        const val = Number(minsMatch[1]);
+        mins = /^h/i.test(minsMatch[2]) ? Math.round(val * 60) : Math.round(val);
+      }
 
-  // 8. Log study session intent
-  const logMatch = userMessage.match(
-    /(?:log|studied|practised|practiced)\s+(\d+)\s*(?:min|minutes|m)\s+(?:of|on|studying)?\s*([^.\n]+)/i
-  );
-  if (logMatch) {
-    const exec = await executeAgentTool(userId, 'log_learning_session', {
-      duration_minutes: Number(logMatch[1]),
-      topic: logMatch[2].trim(),
-      domain: /verilog|vlsi|esp32|pcb|ece/i.test(logMatch[2]) ? 'ece' : 'ai',
-    });
-    if (exec.action) actions.push(exec.action);
-  }
+      // Extract clean subject/topic
+      let topic = clause
+        .replace(/^(?:i\s+am|i'm|i)\s+/i, '')
+        .replace(/\b(?:currently|now|right\s+now)\b/gi, '')
+        .replace(/\b(?:learned|learnt|studied|revised|practised|practiced|worked\s+on|working\s+on|completed|finished|solved|nerchukunnanu|nerchukunna|sadivanu|chadivanu|chesanu|gurinchi|about|my|the|a|an|for|two|three|problems?|revision)\b/gi, ' ')
+        .replace(/(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b/gi, ' ')
+        .replace(/[.!?,;]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
 
-  // 9. Save Contact intent
-  const contactMatch = userMessage.match(
-    /(?:add|save)\s+(?:a\s+)?contact\s+([A-Z][a-zA-Z\s]{2,40})(?:,\s*([^,\n]+))?(?:,\s*at\s+([^,\n]+))?/i
-  );
-  if (contactMatch) {
-    const exec = await executeAgentTool(userId, 'create_contact', {
-      name: contactMatch[1].trim(),
-      designation: contactMatch[2]?.trim() || '',
-      company: contactMatch[3]?.trim() || '',
-    });
-    if (exec.action) actions.push(exec.action);
-  }
+      if (/coding\s+problems?/i.test(clause) && (!topic || topic.length < 3)) {
+        topic = 'Coding Problems';
+      } else if (/python/i.test(clause) && /revis/i.test(clause)) {
+        topic = 'Python revision';
+      } else if (!topic && /ai\s*agents?/i.test(clause)) {
+        topic = 'AI Agents';
+      } else if (!topic) {
+        topic = clause.replace(/[.!?,;]+$/g, '').trim().slice(0, 80);
+      }
 
-  // 10. Organize unstructured info / Daily Review / Email detection
-  const emailMatch = userMessage.match(/\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/);
-  if (emailMatch && /(?:email|mail|digest|update|notify|save|organize)/i.test(userMessage)) {
-    const exec = await executeAgentTool(userId, 'update_profile_info', { notification_email: emailMatch[1] });
-    if (exec.action) actions.push(exec.action);
-  }
+      const wantsFocus = /currently|right\s+now|working\s+on/i.test(clause);
+      if (wantsFocus) {
+        const fExec = await executeAgentTool(userId, 'set_daily_focus', { focus: topic });
+        if (fExec.action) actions.push(fExec.action);
+      }
 
-  const learnedMatch = userMessage.match(/(?:today\s+i\s+learned|learned\s+today|learned\s*:)\s*([^.\n]+)/i);
-  const tomorrowLineMatch = userMessage.match(
-    /(?:tomorrow\s+(?:i\s+need\s+to|priority|priorities|plan)\s*:?)\s*([^.\n]+)/i
-  );
-  if (learnedMatch || tomorrowLineMatch) {
-    const exec = await executeAgentTool(userId, 'save_daily_review', {
-      learned_today: learnedMatch?.[1]?.trim() || '',
-      tomorrow_priorities: tomorrowLineMatch ? [tomorrowLineMatch[1].trim()] : [],
-    });
-    if (exec.action) actions.push(exec.action);
-    if (tomorrowLineMatch && !taskTrigger) {
-      const tExec = await executeAgentTool(userId, 'schedule_daily_tasks', {
-        when: 'tomorrow',
-        tasks: [{ title: tomorrowLineMatch[1].trim() }],
+      const exec = await executeAgentTool(userId, 'record_daily_activity', {
+        topic,
+        duration_minutes: mins,
+        notes: `Recorded from conversation: ${rawMessage.slice(0, 180)}`,
       });
-      if (tExec.action) actions.push(tExec.action);
+      if (exec.action) actions.push(exec.action);
+      else if (exec.result?.duplicatePrevented) duplicateHitTopic = topic;
+    }
+
+    if (duplicateHitTopic && actions.length === 0) {
+      return {
+        reply: isTeluguTone
+          ? `Idi already today's learning logs lo save ayindi (**${duplicateHitTopic}**). Duplicate entry create cheyaledu.`
+          : `I already have **${duplicateHitTopic}** with that duration logged for today, so I skipped creating a duplicate entry.`,
+        actions: [],
+      };
     }
   }
 
-  const state = (await executeAgentTool(userId, 'query_work_and_schedule', {})).result;
+  // 8. Complete Task ("Mark my Verilog revision as completed")
+  const completeMatch = rawMessage.match(/(?:complete|finished|finish|mark)\s+(?:my\s+)?["']?([^"'\n.;]+?)(?:\s+as\s+(?:completed|done))?["']?$/i);
+  if (completeMatch && actions.length === 0 && !projectMatch && !/\bmodule\b/i.test(rawMessage)) {
+    const candidate = completeMatch[1].replace(/\b(task|completed|done)\b/gi, '').trim();
+    if (candidate.length >= 2) {
+      const exec = await executeAgentTool(userId, 'complete_task', { title: candidate });
+      if (exec.action) actions.push(exec.action);
+    }
+  }
 
   if (actions.length > 0) {
-    const lines = [
-      `Got it — I automatically updated **${actions.length} item(s)** in your NEXUS 2027 workspace:`,
-      ``,
-      ...actions.map((a) => `- **${a.label}** — ${a.detail}`),
-      ``,
-      `### Live Workspace Snapshot`,
-      `- **Daily Focus:** ${state.dailyFocus || 'Not set yet'}`,
-      `- **Pending Tasks:** ${state.pendingTasks.length} scheduled`,
-      `- **Active Projects:** ${state.projects.length}`,
-      ``,
-      `_What else are you working on, or would you like me to schedule a next task for this?_`,
-    ];
-    return { reply: lines.join('\n'), actions };
+    const summaryList = actions.map((a) => `- **${a.label}** — ${a.detail}`).join('\n');
+    return {
+      reply: isTeluguTone
+        ? `Done! Mee NEXUS workspace lo update chesanu:\n\n${summaryList}`
+        : `Updated your NEXUS workspace:\n\n${summaryList}`,
+      actions,
+      navigationRoute,
+      requiresConfirmation,
+    };
   }
 
-  const isScheduleQuestion =
-    /\b(schedule|today|tomorrow|task|tasks|deadline|deadlines|upcoming|status|digest|email)\b/i.test(lower);
-  if (isScheduleQuestion) {
-    const taskLines =
-      state.pendingTasks.length > 0
-        ? state.pendingTasks
-            .slice(0, 8)
-            .map(
-              (t: any) =>
-                `- **${t.title}** (${t.priority}, ~${t.estimated_minutes}m${t.due_date ? `, due ${t.due_date}` : ''})`
-            )
-        : ['- No pending tasks scheduled yet. Tell me: _"Schedule my daily tasks: ..."_'];
-
-    const projectLines =
-      state.projects.length > 0
-        ? state.projects
-            .slice(0, 5)
-            .map(
-              (p: any) =>
-                `- **${p.title}** — Stage: ${p.stage} (${p.progress_pct}%${p.is_public ? ', Public' : ', Private'})`
-            )
-        : ['- No projects saved yet. Tell me: _"Create a new project called ..."_'];
-
-    const eventLines =
-      state.upcomingEvents.length > 0
-        ? state.upcomingEvents.map((e: any) => `- **${e.type}:** ${e.title} (${e.date})`)
-        : ['- No upcoming deadlines or interviews logged.'];
-
-    const lines = [
-      `### Your Current Work & Schedule (${state.todayDate})`,
-      `- **2027 Overall Progress:** ${state.overallProgress}% · **Streak:** ${state.learningStreak}d`,
-      `- **Daily Focus:** ${state.dailyFocus || 'Not set yet'}`,
-      `- **Email Digests:** ${
-        state.digestConfig.email
-          ? `${state.digestConfig.email} at ${state.digestConfig.morningTime} & ${state.digestConfig.eveningTime} (${state.digestConfig.timezone})`
-          : 'Not configured yet'
-      }`,
-      ``,
-      `### Pending & Scheduled Tasks`,
-      ...taskLines,
-      ``,
-      `### Projects`,
-      ...projectLines,
-      ``,
-      `### Upcoming Deadlines & Events`,
-      ...eventLines,
-      ``,
-      `_Ask me anything else, or tell me what you're currently working on so I can keep your tracker updated._`,
+  // 9. Database Queries (Tests 3, 5, and Q&A over Progress/Skills/Monthly Reports)
+  if (/\b(what\s+did\s+i\s+(?:complete|do|learn)|completed\s+today|done\s+today|today'?s?\s+progress)\b/i.test(lower)) {
+    const q = (await executeAgentTool(userId, 'retrieve_daily_progress', {})).result;
+    const doneItems = [
+      ...q.completedTasks.map((t: any) => `- Completed task: **${t.title}**`),
+      ...q.learningLogs.map((l: any) => `- Studied/Practised **${l.topic}** (${l.duration_minutes}m · ${l.domain.toUpperCase()})`),
     ];
-    return { reply: lines.join('\n'), actions: [] };
+    return {
+      reply:
+        doneItems.length > 0
+          ? `Here is what you completed today (**${q.date}** — **${q.learningHours}h** logged):\n\n${doneItems.join('\n')}`
+          : `No completed tasks or learning sessions are recorded yet for **${q.date}**.`,
+      actions: [],
+    };
   }
 
+  if (/\b(how\s+much\s+time|how\s+many\s+hours)\b.*\b(week|ee\s*varam|learning)\b/i.test(lower)) {
+    const q = (await executeAgentTool(userId, 'retrieve_weekly_progress', {})).result;
+    const domainBreakdown = Object.entries(q.minutesByDomain || {})
+      .map(([d, m]) => `- **${d.toUpperCase()}**: ${Number(((Number(m) || 0) / 60).toFixed(1))}h (${m} min)`)
+      .join('\n');
+    return {
+      reply:
+        q.sessionsCount > 0
+          ? `This week (**${q.startDate} → ${q.endDate}**), you logged **${q.totalHours} hours** (${q.totalMinutes} minutes across ${q.sessionsCount} sessions):\n\n${domainBreakdown}`
+          : `You have **0 hours** of learning logged between ${q.startDate} and ${q.endDate}. Tell me what you studied today to log it.`,
+      actions: [],
+    };
+  }
+
+  if (/\b(december|january|february|march|april|may|june|july|august|september|october|november|last\s+month|improving\s+compared)\b.*\b(progress|report|month|improving)\b/i.test(lower) || /\bmonthly\s+progress\b/i.test(lower)) {
+    const q = (await executeAgentTool(userId, 'retrieve_monthly_progress', { month_name: lower })).result;
+    return {
+      reply: [
+        `### Monthly Progress (${q.monthKey})`,
+        `- **Learning Hours:** ${q.learningHours}h (${q.sessionsCount} sessions)`,
+        `- **Tasks Completed:** ${q.tasksCompleted}`,
+        `- **Previous Month (${q.previousMonth.monthKey}):** ${q.previousMonth.learningHours}h · ${q.previousMonth.tasksCompleted} tasks completed`,
+        `- **Comparison:** ${q.deltaHours >= 0 ? `+${q.deltaHours}h` : `${q.deltaHours}h`} vs ${q.previousMonth.monthKey}`,
+      ].join('\n'),
+      actions: [],
+    };
+  }
+
+  const isScheduleOrStatsQuery =
+    /\b(schedule|pending\s+tasks?|remaining\s+tasks?|weekly\s+priorities|project\s+status|current\s+projects?|how\s+many\s+hackathons?|incomplete\s+goals?|which\s+ece\s+skills?|skills?\s+need\s+improvement|goals?\s+are\s+still\s+incomplete)\b/i.test(
+      lower
+    );
+
+  if (isScheduleOrStatsQuery) {
+    const state = (await executeAgentTool(userId, 'retrieve_dashboard_statistics', {})).result;
+    const sections: string[] = [];
+
+    if (/ece|skill/i.test(lower)) {
+      const eceList =
+        state.weakEceSkills.length > 0
+          ? state.weakEceSkills.map((s: any) => `- **${s.name}** (${s.module}) — ${s.current_proficiency}%${s.gap_notes ? ` · Gap: ${s.gap_notes}` : ''}`)
+          : ['- No low-proficiency ECE skill gaps recorded yet. Add your ECE skills in AI + ECE Lab.'];
+      sections.push(`### ECE Skills Needing Attention\n${eceList.join('\n')}`);
+    }
+    if (/hackathon/i.test(lower)) {
+      sections.push(
+        `### Hackathons\n- **Total tracked:** ${state.hackathonSummary.total} (${state.hackathonSummary.submitted} submitted, ${state.hackathonSummary.finalistOrWinner} finalist/winner)`
+      );
+    }
+    if (/project/i.test(lower)) {
+      const pList =
+        state.projects.length > 0
+          ? state.projects.map((p: any) => `- **${p.title}** — Stage: ${p.stage} (${p.progress_pct}%)`)
+          : ['- No projects saved yet.'];
+      sections.push(`### Projects\n${pList.join('\n')}`);
+    }
+    if (/goal/i.test(lower)) {
+      const gList =
+        state.incompleteGoals.length > 0
+          ? state.incompleteGoals.map((g: any) => `- **${g.title}** (${g.timeframe}) — ${g.progress}%`)
+          : ['- No incomplete goals remaining.'];
+      sections.push(`### Incomplete Goals\n${gList.join('\n')}`);
+    }
+    if (sections.length === 0 || /schedule|task|priorit/i.test(lower)) {
+      const tList =
+        state.pendingTasks.length > 0
+          ? state.pendingTasks.slice(0, 10).map((t: any) => `- **${t.title}** (${t.priority}${t.due_date ? `, due ${t.due_date}` : ''})`)
+          : ['- No pending tasks scheduled.'];
+      sections.push(`### Pending & Scheduled Tasks\n${tList.join('\n')}`);
+    }
+
+    return {
+      reply: sections.join('\n\n'),
+      actions: [],
+    };
+  }
+
+  // 10. Conversational Mentor / General Knowledge Q&A (Test 9 — never creates fake records!)
   const mentorResult = await generateMentorReply({
     userId,
     mode,
-    userMessage,
+    userMessage: rawMessage,
     history,
   });
   return {

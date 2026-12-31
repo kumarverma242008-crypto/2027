@@ -39,7 +39,8 @@ const NAV_GROUPS = [
     label: 'Core',
     items: [
       { to: '/', label: 'Command Centre', icon: LayoutDashboard },
-      { to: '/mentor', label: 'NEXUS AI Mentor', icon: Bot },
+      { to: '/nexus-ai', label: 'NEXUS AI Core', icon: Bot },
+      { to: '/mentor', label: 'AI Mentor Sessions', icon: Sparkles },
       { to: '/goals', label: 'Goals & Tasks', icon: Target },
       { to: '/reviews', label: 'Daily / Weekly / Monthly', icon: ClipboardCheck },
     ],
@@ -301,7 +302,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/15 to-blue-500/15 border border-cyan-500/30 text-xs font-semibold text-cyan-700 dark:text-cyan-300 hover:border-cyan-400 transition-colors"
             >
               <Bot className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">AI Agent</span>
+              <span className="hidden sm:inline">NEXUS AI</span>
             </button>
 
             {/* Theme Toggle */}
@@ -437,6 +438,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Global Quick AI Agent Drawer */}
       <QuickAgentDrawer open={agentOpen} onClose={() => setAgentOpen(false)} />
+
+      {/* Floating NEXUS AI Orb across all dashboards */}
+      {!agentOpen && location.pathname !== '/nexus-ai' && (
+        <button
+          type="button"
+          onClick={() => setAgentOpen(true)}
+          aria-label="Open NEXUS AI Assistant"
+          title="Talk to NEXUS AI"
+          className="fixed bottom-5 right-5 z-40 group flex items-center gap-2.5 pl-3 pr-4 py-2.5 rounded-full bg-gradient-to-r from-[#071835] to-[#0a254d] border border-cyan-400/50 text-cyan-200 shadow-[0_8px_30px_rgba(6,182,212,0.35)] hover:border-cyan-300 hover:scale-105 transition-all"
+        >
+          <span className="relative flex items-center justify-center w-7 h-7 rounded-full bg-gradient-to-br from-cyan-400 to-blue-600 text-white font-mono text-xs font-bold">
+            N
+            <span className="absolute -inset-0.5 rounded-full border border-cyan-300/60 animate-ping opacity-40" />
+          </span>
+          <span className="text-xs font-semibold tracking-wide hidden sm:inline">NEXUS AI</span>
+        </button>
+      )}
 
       {/* Global Search & Command Palette */}
       {cmdOpen && (

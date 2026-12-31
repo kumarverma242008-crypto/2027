@@ -296,13 +296,13 @@ async function runTests() {
     assert.equal(logsRes.status, 200);
     assert.equal(logsRes.data.logs.length, 1);
 
-    // 16. Action-Capable & Continuous AI Agent: live status update, create project, schedule tasks, history persistence
+    // 16. NEXUS AI: All 10 Acceptance Scenarios, Bilingual Telugu/Tenglish, Memory, Navigation & Confirmation
     const liveStatusRes = await req('POST', '/api/agent/chat', {
       message: 'I am currently working on building my Edge TinyML audio pipeline for ESP32',
     });
     assert.equal(liveStatusRes.status, 201);
     assert.ok(liveStatusRes.data.actions.some((a: any) => a.tool === 'set_daily_focus'));
-    assert.ok(liveStatusRes.data.actions.some((a: any) => a.tool === 'log_learning_session'));
+    assert.ok(liveStatusRes.data.actions.some((a: any) => a.tool === 'record_daily_activity'));
 
     const agentProj = await req('POST', '/api/agent/chat', {
       message: 'Create a new project called Autonomous Rover Vision using ESP32 and AI',
@@ -314,7 +314,7 @@ async function runTests() {
       message: 'Schedule my daily tasks: verify UART driver, benchmark quantization, review notes',
     });
     assert.equal(agentTasks.status, 201);
-    assert.ok(agentTasks.data.actions.some((a: any) => a.tool === 'schedule_daily_tasks'));
+    assert.ok(agentTasks.data.actions.some((a: any) => a.tool === 'create_task'));
 
     const agentScheduleQ = await req('POST', '/api/agent/chat', {
       message: 'What is on my schedule and projects today?',
@@ -323,9 +323,106 @@ async function runTests() {
     assert.ok(agentScheduleQ.data.reply.includes('Autonomous Rover Vision'));
     assert.ok(agentScheduleQ.data.reply.includes('verify UART driver'));
 
+    // TEST 1: Log learning activity
+    const test1 = await req('POST', '/api/agent/chat', {
+      message: 'Today I learned Python for 30 minutes.',
+    });
+    assert.equal(test1.status, 201);
+    assert.ok(test1.data.actions.some((a: any) => a.tool === 'record_daily_activity'));
+
+    // TEST 8: Duplicate prevention when repeating exact same activity
+    const test8Dup = await req('POST', '/api/agent/chat', {
+      message: 'Today I learned Python for 30 minutes.',
+    });
+    assert.equal(test8Dup.status, 201);
+    assert.equal(test8Dup.data.actions.length, 0);
+    assert.ok(/already|duplicate|skipped/i.test(test8Dup.data.reply));
+
+    // TEST 2: Telugu / Tenglish understanding
+    const test2Telugu = await req('POST', '/api/agent/chat', {
+      message: 'Nenu ivala AI agents gurinchi nerchukunnanu.',
+    });
+    assert.equal(test2Telugu.status, 201);
+    assert.equal(test2Telugu.data.language, 'te-en');
+    assert.ok(test2Telugu.data.actions.some((a: any) => a.tool === 'record_daily_activity'));
+
+    // Partial course module completion in Telugu-English (never marks 100% complete)
+    const modulePartial = await req('POST', '/api/agent/chat', {
+      message: 'Nenu ivala AI agents course lo first module complete chesanu.',
+    });
+    assert.equal(modulePartial.status, 201);
+    assert.ok(modulePartial.data.actions.some((a: any) => a.tool === 'update_learning_progress'));
+    assert.ok(!modulePartial.data.reply.includes('100%'));
+
+    // TEST 3: Retrieve daily progress
+    const test3Daily = await req('POST', '/api/agent/chat', {
+      message: 'What did I complete today?',
+    });
+    assert.equal(test3Daily.status, 201);
+    assert.ok(test3Daily.data.reply.includes('Python'));
+
+    // TEST 4: Dashboard navigation command
+    const test4Nav = await req('POST', '/api/agent/chat', {
+      message: 'Open my ECE dashboard.',
+    });
+    assert.equal(test4Nav.status, 201);
+    assert.equal(test4Nav.data.navigationRoute, '/ece-lab');
+
+    // TEST 5: Weekly learning time calculation from DB
+    const test5Weekly = await req('POST', '/api/agent/chat', {
+      message: 'How much time did I spend learning this week?',
+    });
+    assert.equal(test5Weekly.status, 201);
+    assert.ok(test5Weekly.data.reply.includes('hours'));
+
+    // TEST 6: Add task to tomorrow
+    const test6Tomorrow = await req('POST', '/api/agent/chat', {
+      message: 'Add PCB design revision to tomorrow.',
+    });
+    assert.equal(test6Tomorrow.status, 201);
+    assert.ok(test6Tomorrow.data.actions.some((a: any) => a.tool === 'create_task'));
+
+    // TEST 9: Unrelated general knowledge question without DB mutation
+    const test9General = await req('POST', '/api/agent/chat', {
+      message: 'What is backpropagation in neural networks?',
+    });
+    assert.equal(test9General.status, 201);
+    assert.equal(test9General.data.actions.length, 0);
+
+    // TEST 10: Ambiguous instruction triggers clarification instead of guessing
+    const test10Ambiguous = await req('POST', '/api/agent/chat', {
+      message: 'Update my progress.',
+    });
+    assert.equal(test10Ambiguous.status, 201);
+    assert.equal(test10Ambiguous.data.actions.length, 0);
+    assert.ok(test10Ambiguous.data.reply.includes('?'));
+
+    // Persistent Memory & Hub API check
+    const memPost = await req('POST', '/api/agent/memory', {
+      category: 'profile',
+      content: 'Focus on TinyML and VLSI verification in 2027',
+    });
+    assert.equal(memPost.status, 201);
+    const hubRes = await req('GET', '/api/agent/hub');
+    assert.equal(hubRes.status, 200);
+    assert.ok(hubRes.data.stats.weekLearningHours > 0);
+
+    // TEST 7: Logout & re-login preserves memory & conversation history
+    await req('POST', '/api/auth/logout');
+    cookieJar = '';
+    const relogin = await req('POST', '/api/auth/login', {
+      identifier: 'arjun_ece',
+      password: 'UsernamePass2027!',
+    });
+    assert.equal(relogin.status, 200);
+
     const agentHistory = await req('GET', '/api/agent/history');
     assert.equal(agentHistory.status, 200);
-    assert.ok(agentHistory.data.messages.length >= 8);
+    assert.ok(agentHistory.data.messages.length >= 16);
+
+    const memAfterLogin = await req('GET', '/api/agent/memory');
+    assert.equal(memAfterLogin.status, 200);
+    assert.ok(memAfterLogin.data.items.some((m: any) => m.content.includes('TinyML')));
 
     // 17. Strict Viewer Isolation: private projects stay hidden & disabling public_enabled hides portfolio
     const arjunSlug = userLogin.data.profileSlug;

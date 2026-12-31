@@ -19,6 +19,7 @@ import { ReviewsPage } from './pages/ReviewsPage';
 import { GoalsPage } from './pages/GoalsPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { NexusAiPage } from './pages/NexusAiPage';
 import { PublicProfilePage } from './pages/PublicProfilePage';
 import { SkeletonBlock } from './components/ui/Primitives';
 
@@ -78,6 +79,7 @@ function ProtectedRoutes() {
     <AppShell>
       <Routes>
         <Route path="/" element={<DashboardPage />} />
+        <Route path="/nexus-ai" element={<NexusAiPage />} />
         <Route path="/academy" element={<AcademyPage />} />
         <Route path="/ece-lab" element={<EceLabPage />} />
         <Route path="/mentor" element={<MentorPage />} />

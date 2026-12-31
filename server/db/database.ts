@@ -301,6 +301,8 @@ function getSharedSchemaStatements(isPg: boolean): string[] {
       evening_digest_time TEXT NOT NULL DEFAULT '20:00',
       last_morning_sent_date TEXT,
       last_evening_sent_date TEXT,
+      proactive_suggestions_enabled INTEGER NOT NULL DEFAULT 1,
+      preferred_language TEXT NOT NULL DEFAULT 'auto',
       created_at TEXT NOT NULL DEFAULT ${tsDefault},
       updated_at TEXT NOT NULL DEFAULT ${tsDefault}
     )`,
@@ -652,6 +654,18 @@ function getSharedSchemaStatements(isPg: boolean): string[] {
       sent_for_date TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT ${tsDefault}
     )`,
+    `CREATE TABLE IF NOT EXISTS agent_memory (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      category TEXT NOT NULL DEFAULT 'profile',
+      memory_key TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'conversation',
+      pinned INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_agent_memory_user ON agent_memory(user_id, category)`,
     `CREATE INDEX IF NOT EXISTS idx_goals_user ON goals(user_id)`,
     `CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id)`,
     `CREATE INDEX IF NOT EXISTS idx_skills_user_domain ON skills(user_id, domain)`,
@@ -687,6 +701,8 @@ async function runPostgresMigrations(pool: pg.Pool): Promise<void> {
       `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS evening_digest_time TEXT NOT NULL DEFAULT '20:00'`,
       `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS last_morning_sent_date TEXT`,
       `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS last_evening_sent_date TEXT`,
+      `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS proactive_suggestions_enabled INTEGER NOT NULL DEFAULT 1`,
+      `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS preferred_language TEXT NOT NULL DEFAULT 'auto'`,
       `ALTER TABLE mentor_messages ADD COLUMN IF NOT EXISTS actions_json TEXT NOT NULL DEFAULT '[]'`,
     ];
     for (const s of alterStmts) {
@@ -713,6 +729,8 @@ function runSqliteMigrations(db: DatabaseSync): void {
   ensureColumn(db, 'profiles', 'evening_digest_time', "TEXT NOT NULL DEFAULT '20:00'");
   ensureColumn(db, 'profiles', 'last_morning_sent_date', 'TEXT');
   ensureColumn(db, 'profiles', 'last_evening_sent_date', 'TEXT');
+  ensureColumn(db, 'profiles', 'proactive_suggestions_enabled', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'profiles', 'preferred_language', "TEXT NOT NULL DEFAULT 'auto'");
   ensureColumn(db, 'mentor_messages', 'actions_json', "TEXT NOT NULL DEFAULT '[]'");
 }
 
