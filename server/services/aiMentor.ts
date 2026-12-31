@@ -361,7 +361,7 @@ function buildGroundedLocalMentorReply(
   } else if (mode === 'career_industry' || lower.includes('intern') || lower.includes('resume') || lower.includes('linkedin') || lower.includes('interview')) {
     lines.push(`### Career, Internship & Networking Strategy`);
     lines.push(
-      `1. Tailor your resume version per domain (AI Engineering vs Embedded AI vs VLSI/Hardware) and track every application in **Career & Internship Tracker**.\n2. In **Networking CRM**, focus on genuine curiosity—reference a specific engineering problem, article, or project when reaching out to founders, engineers, or faculty.\n3. Use your real shipped prototypes and workshop leadership as concrete proof of initiative during interviews.`
+      `1. Tailor your resume version per domain (AI Engineering vs Embedded AI vs VLSI/Hardware) and track every application in **Career & Internship Tracker**.\n2. In **Networking**, focus on genuine curiosity—reference a specific engineering problem, article, or project when reaching out to founders, engineers, or faculty.\n3. Use your real shipped prototypes and workshop leadership as concrete proof of initiative during interviews.`
     );
   } else {
     lines.push(`### Accountability & Review Next Steps`);
@@ -496,7 +496,7 @@ export async function generateReviewAnalysis(params: {
     `- **Recommendations for Next Period:**`,
     `  1. Pick one primary AI or ECE skill gap to raise by +15% through hands-on exercises.`,
     `  2. Advance at least one milestone in your active project or upcoming competition/workshop.`,
-    `  3. Schedule one meaningful follow-up in your Networking CRM or submit one well-researched opportunity.`,
+    `  3. Schedule one meaningful follow-up in Networking or submit one well-researched opportunity.`,
   ].join('\n');
 
   return { analysis, providerUsed: 'local_context_engine' };

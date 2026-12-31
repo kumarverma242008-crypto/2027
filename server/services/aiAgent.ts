@@ -335,7 +335,7 @@ function executeAgentTool(userId: string, name: string, args: Record<string, any
         action: {
           tool: 'create_contact',
           label: `Saved Contact: ${cName}`,
-          detail: [args.designation, args.company].filter(Boolean).join(' @ ') || 'Networking CRM',
+          detail: [args.designation, args.company].filter(Boolean).join(' @ ') || 'Networking',
           route: '/networking',
           recordId: id,
         },

@@ -178,7 +178,7 @@ export function NetworkingPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        badge="Professional Networking CRM"
+        badge="Professional Networking"
         title="Mentors, Founders & Industry Relationships"
         subtitle="Build authentic relationships with startup founders, CEOs, mentors, faculty, and recruiters. Draft thoughtful messages manually—never automated spam."
         actions={

@@ -93,7 +93,7 @@ const ACHIEVEMENT_RULES: AchievementRule[] = [
   {
     code: 'network_builder',
     title: 'Strategic Connector',
-    description: 'Built 10+ meaningful professional connections in the Networking CRM.',
+    description: 'Built 10+ meaningful professional connections in Networking.',
     category: 'Networking',
     check: (s) => (s.contactsCount >= 10 ? `${s.contactsCount} professional contacts` : null),
   },

@@ -389,7 +389,7 @@ export function DashboardPage() {
                 9-Domain Engineering &amp; Growth Radar
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Every score is computed dynamically from your saved courses, skills, projects, CRM, and reviews.
+                Every score is computed dynamically from your saved courses, skills, projects, networking, and reviews.
               </p>
             </div>
             <button

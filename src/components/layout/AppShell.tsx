@@ -58,7 +58,7 @@ const NAV_GROUPS = [
       { to: '/projects', label: 'Innovation & Projects', icon: FolderGit2 },
       { to: '/hackathons', label: 'Hackathon Hub', icon: Trophy },
       { to: '/workshops', label: 'AI Workshops', icon: Presentation },
-      { to: '/networking', label: 'Networking CRM', icon: Users },
+      { to: '/networking', label: 'Networking', icon: Users },
       { to: '/career', label: 'Career & Internships', icon: Briefcase },
     ],
   },
