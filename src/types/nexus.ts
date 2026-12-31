@@ -1,5 +1,6 @@
 export interface User {
   id: string;
+  username: string;
   email: string;
   fullName: string;
 }
@@ -24,6 +25,12 @@ export interface Profile {
   public_sections: Record<string, boolean>;
   daily_focus: string;
   mission_note: string;
+  notification_email?: string;
+  digest_timezone?: string;
+  morning_digest_enabled?: boolean;
+  morning_digest_time?: string;
+  evening_digest_enabled?: boolean;
+  evening_digest_time?: string;
 }
 
 export interface DomainProgress {

@@ -6,7 +6,8 @@ CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 -- 1. USERS (when using custom auth; or map user_id to auth.uid() in Supabase Auth)
 CREATE TABLE IF NOT EXISTS users (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  email TEXT UNIQUE NOT NULL,
+  username TEXT UNIQUE,
+  email TEXT UNIQUE,
   password_hash TEXT NOT NULL,
   full_name TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -48,6 +49,14 @@ CREATE TABLE IF NOT EXISTS profiles (
   resume_notes TEXT NOT NULL DEFAULT '',
   linkedin_checklist_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   linkedin_notes TEXT NOT NULL DEFAULT '',
+  notification_email TEXT NOT NULL DEFAULT '',
+  digest_timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+  morning_digest_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  morning_digest_time TEXT NOT NULL DEFAULT '08:00',
+  evening_digest_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  evening_digest_time TEXT NOT NULL DEFAULT '20:00',
+  last_morning_sent_date DATE,
+  last_evening_sent_date DATE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -415,6 +424,22 @@ CREATE TABLE IF NOT EXISTS notifications (
   type TEXT NOT NULL DEFAULT 'info',
   link TEXT NOT NULL DEFAULT '/',
   is_read BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS email_digest_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  digest_type TEXT NOT NULL,
+  recipient_email TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  body_html TEXT NOT NULL,
+  body_text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'sent',
+  provider TEXT NOT NULL DEFAULT 'resend',
+  error_message TEXT NOT NULL DEFAULT '',
+  execution_id TEXT NOT NULL DEFAULT '',
+  sent_for_date DATE NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

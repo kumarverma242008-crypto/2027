@@ -84,6 +84,8 @@ export function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [editingFocus, setEditingFocus] = useState(false);
   const [focusDraft, setFocusDraft] = useState('');
+  const [emailDraft, setEmailDraft] = useState('');
+  const [savingEmail, setSavingEmail] = useState(false);
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [addingTask, setAddingTask] = useState(false);
 
@@ -106,6 +108,25 @@ export function DashboardPage() {
     setEditingFocus(false);
     await refreshSession();
     load();
+  };
+
+  const saveQuickEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailDraft.trim()) return;
+    setSavingEmail(true);
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Kolkata';
+      await api.patch('/api/profile', {
+        notification_email: emailDraft.trim(),
+        digest_timezone: tz,
+        morning_digest_enabled: true,
+        evening_digest_enabled: true,
+      });
+      await refreshSession();
+      load();
+    } finally {
+      setSavingEmail(false);
+    }
   };
 
   const addTodayTask = async (e: React.FormEvent) => {
@@ -240,6 +261,31 @@ export function DashboardPage() {
               </p>
             )}
           </div>
+
+          {!profile?.notification_email && (
+            <form
+              onSubmit={saveQuickEmail}
+              className="mt-4 p-3.5 rounded-xl bg-cyan-500/10 border border-cyan-500/25 flex flex-col sm:flex-row sm:items-center gap-2.5"
+            >
+              <div className="flex-1 text-xs">
+                <strong className="text-cyan-700 dark:text-cyan-300">Daily 8:00 AM &amp; 8:00 PM Email Updates:</strong>{' '}
+                Add your email to get morning progress plans and evening work analysis.
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="email"
+                  required
+                  value={emailDraft}
+                  onChange={(e) => setEmailDraft(e.target.value)}
+                  placeholder="you@gmail.com"
+                  className={`${inputClass} py-1.5 text-xs w-48`}
+                />
+                <button type="submit" disabled={savingEmail} className={`${btnPrimary} py-1.5 text-xs`}>
+                  {savingEmail ? 'Saving...' : 'Enable'}
+                </button>
+              </div>
+            </form>
+          )}
         </GlassCard>
 
         {/* YOUR 2027 MISSION */}

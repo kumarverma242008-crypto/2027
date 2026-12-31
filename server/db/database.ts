@@ -5,8 +5,15 @@ import path from 'node:path';
 let dbInstance: DatabaseSync | null = null;
 
 export function getDbPath(): string {
-  const configured = process.env.SQLITE_PATH || './data/nexus2027.db';
-  return path.isAbsolute(configured) ? configured : path.resolve(process.cwd(), configured);
+  if (process.env.SQLITE_PATH) {
+    return path.isAbsolute(process.env.SQLITE_PATH)
+      ? process.env.SQLITE_PATH
+      : path.resolve(process.cwd(), process.env.SQLITE_PATH);
+  }
+  if (process.env.VERCEL) {
+    return '/tmp/nexus2027.db';
+  }
+  return path.resolve(process.cwd(), 'data', 'nexus2027.db');
 }
 
 export function getDb(): DatabaseSync {
@@ -36,7 +43,8 @@ function runMigrations(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
-      email TEXT UNIQUE NOT NULL,
+      username TEXT UNIQUE,
+      email TEXT UNIQUE,
       password_hash TEXT NOT NULL,
       full_name TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -77,6 +85,14 @@ function runMigrations(db: DatabaseSync): void {
       resume_notes TEXT NOT NULL DEFAULT '',
       linkedin_checklist_json TEXT NOT NULL DEFAULT '[]',
       linkedin_notes TEXT NOT NULL DEFAULT '',
+      notification_email TEXT NOT NULL DEFAULT '',
+      digest_timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+      morning_digest_enabled INTEGER NOT NULL DEFAULT 1,
+      morning_digest_time TEXT NOT NULL DEFAULT '08:00',
+      evening_digest_enabled INTEGER NOT NULL DEFAULT 1,
+      evening_digest_time TEXT NOT NULL DEFAULT '20:00',
+      last_morning_sent_date TEXT,
+      last_evening_sent_date TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -432,6 +448,22 @@ function runMigrations(db: DatabaseSync): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS email_digest_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      digest_type TEXT NOT NULL,
+      recipient_email TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      body_html TEXT NOT NULL,
+      body_text TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'sent',
+      provider TEXT NOT NULL DEFAULT 'resend',
+      error_message TEXT NOT NULL DEFAULT '',
+      execution_id TEXT NOT NULL DEFAULT '',
+      sent_for_date TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_goals_user ON goals(user_id);
     CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id);
     CREATE INDEX IF NOT EXISTS idx_skills_user_domain ON skills(user_id, domain);
@@ -444,5 +476,51 @@ function runMigrations(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_career_user ON career_applications(user_id);
     CREATE INDEX IF NOT EXISTS idx_mentor_convos_user ON mentor_conversations(user_id);
     CREATE INDEX IF NOT EXISTS idx_mentor_msgs_convo ON mentor_messages(conversation_id);
+    CREATE INDEX IF NOT EXISTS idx_digest_logs_user ON email_digest_logs(user_id, sent_for_date);
+  `);
+
+  ensureColumn(db, 'users', 'username', 'TEXT');
+  migrateUsersNullableEmail(db);
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username);');
+  ensureColumn(db, 'profiles', 'notification_email', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'profiles', 'digest_timezone', "TEXT NOT NULL DEFAULT 'Asia/Kolkata'");
+  ensureColumn(db, 'profiles', 'morning_digest_enabled', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'profiles', 'morning_digest_time', "TEXT NOT NULL DEFAULT '08:00'");
+  ensureColumn(db, 'profiles', 'evening_digest_enabled', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'profiles', 'evening_digest_time', "TEXT NOT NULL DEFAULT '20:00'");
+  ensureColumn(db, 'profiles', 'last_morning_sent_date', 'TEXT');
+  ensureColumn(db, 'profiles', 'last_evening_sent_date', 'TEXT');
+}
+
+function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
+
+function migrateUsersNullableEmail(db: DatabaseSync): void {
+  const cols = db.prepare('PRAGMA table_info(users)').all() as { name: string; notnull: number }[];
+  const emailCol = cols.find((c) => c.name === 'email');
+  if (!emailCol || emailCol.notnull === 0) return;
+
+  db.exec(`
+    PRAGMA foreign_keys = OFF;
+    BEGIN TRANSACTION;
+    CREATE TABLE users_new (
+      id TEXT PRIMARY KEY,
+      username TEXT UNIQUE,
+      email TEXT UNIQUE,
+      password_hash TEXT NOT NULL,
+      full_name TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    INSERT INTO users_new (id, username, email, password_hash, full_name, created_at, updated_at)
+    SELECT id, username, email, password_hash, full_name, created_at, updated_at FROM users;
+    DROP TABLE users;
+    ALTER TABLE users_new RENAME TO users;
+    COMMIT;
+    PRAGMA foreign_keys = ON;
   `);
 }

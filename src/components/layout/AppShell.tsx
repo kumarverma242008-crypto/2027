@@ -319,7 +319,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </button>
 
               {notifOpen && (
-                <div className="absolute right-0 mt-2 w-80 sm:w-96 glass-panel rounded-2xl shadow-2xl bg-white dark:bg-[#0b1120] border border-slate-200 dark:border-slate-800 overflow-hidden z-50">
+                <div className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl shadow-2xl bg-white dark:bg-[#0b1120] border border-slate-200 dark:border-slate-800 overflow-hidden z-50">
                   <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800">
                     <span className="text-sm font-semibold">Notifications</span>
                     {unreadCount > 0 && (
@@ -379,10 +379,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </button>
 
               {profileOpen && (
-                <div className="absolute right-0 mt-2 w-56 glass-panel rounded-2xl shadow-2xl bg-white dark:bg-[#0b1120] border border-slate-200 dark:border-slate-800 p-1.5 z-50">
+                <div className="absolute right-0 mt-2 w-56 rounded-2xl shadow-2xl bg-white dark:bg-[#0b1120] border border-slate-200 dark:border-slate-800 p-1.5 z-50">
                   <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 mb-1">
                     <div className="text-xs font-semibold truncate">{user?.fullName}</div>
-                    <div className="text-[11px] text-slate-500 truncate">{user?.email}</div>
+                    <div className="text-[11px] text-slate-500 truncate">
+                      {user?.email || (user?.username ? `@${user.username}` : '')}
+                    </div>
                   </div>
                   <button
                     type="button"

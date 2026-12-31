@@ -7,11 +7,12 @@ interface AuthContextValue {
   profile: Profile | null;
   loading: boolean;
   refreshSession: () => Promise<void>;
-  login: (email: string, password: string) => Promise<void>;
+  login: (identifier: string, password: string) => Promise<void>;
   register: (data: {
-    fullName: string;
-    email: string;
+    username: string;
     password: string;
+    fullName?: string;
+    email?: string;
     college?: string;
     branch?: string;
   }) => Promise<void>;
@@ -42,15 +43,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     refreshSession();
   }, [refreshSession]);
 
-  const login = async (email: string, password: string) => {
-    await api.post('/api/auth/login', { email, password });
+  const login = async (identifier: string, password: string) => {
+    await api.post('/api/auth/login', { identifier, password });
     await refreshSession();
   };
 
   const register = async (data: {
-    fullName: string;
-    email: string;
+    username: string;
     password: string;
+    fullName?: string;
+    email?: string;
     college?: string;
     branch?: string;
   }) => {

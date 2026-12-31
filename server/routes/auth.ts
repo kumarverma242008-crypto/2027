@@ -15,15 +15,23 @@ import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 const router = Router();
 
 const registerSchema = z.object({
-  fullName: z.string().min(2).max(100),
-  email: z.string().email(),
+  username: z
+    .string()
+    .min(3, 'Username must be at least 3 characters')
+    .max(32, 'Username must be at most 32 characters')
+    .regex(/^[a-zA-Z0-9_-]+$/, 'Username can only contain letters, numbers, _ and -')
+    .optional(),
+  fullName: z.string().min(2).max(100).optional(),
+  email: z.string().email().optional().or(z.literal('')),
   password: z.string().min(8).max(128),
   college: z.string().max(150).optional(),
   branch: z.string().max(150).optional(),
 });
 
 const loginSchema = z.object({
-  email: z.string().email(),
+  identifier: z.string().min(1).optional(),
+  username: z.string().min(1).optional(),
+  email: z.string().min(1).optional(),
   password: z.string().min(1),
 });
 
@@ -45,36 +53,59 @@ router.post('/register', (req, res) => {
     return;
   }
 
-  const { fullName, email, password, college, branch } = parsed.data;
-  const normalizedEmail = email.trim().toLowerCase();
+  const { username, fullName, email, password, college, branch } = parsed.data;
+  const normalizedEmail = email && email.trim() ? email.trim().toLowerCase() : null;
+  const normalizedUsername = username
+    ? username.trim().toLowerCase()
+    : normalizedEmail
+    ? slugify(normalizedEmail.split('@')[0])
+    : '';
+
+  if (!normalizedUsername && !normalizedEmail) {
+    res.status(400).json({ error: 'Username is required' });
+    return;
+  }
+
+  const displayFullName = fullName?.trim() || username?.trim() || 'NEXUS Engineer';
   const db = getDb();
 
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
-  if (existing) {
-    res.status(409).json({ error: 'An account with this email already exists' });
-    return;
+  if (normalizedUsername) {
+    const existingUser = db.prepare('SELECT id FROM users WHERE username = ?').get(normalizedUsername);
+    if (existingUser) {
+      res.status(409).json({ error: 'This username is already taken' });
+      return;
+    }
+  }
+
+  if (normalizedEmail) {
+    const existingEmail = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
+    if (existingEmail) {
+      res.status(409).json({ error: 'An account with this email already exists' });
+      return;
+    }
   }
 
   const userId = generateId();
   const passwordHash = hashPassword(password);
 
-  let baseSlug = slugify(fullName);
+  let baseSlug = slugify(username?.trim() || displayFullName);
   let slug = baseSlug;
   let suffix = 1;
   while (db.prepare('SELECT id FROM profiles WHERE slug = ?').get(slug)) {
     slug = `${baseSlug}-${suffix++}`;
   }
 
-  db.prepare('INSERT INTO users (id, email, password_hash, full_name) VALUES (?, ?, ?, ?)').run(
+  db.prepare('INSERT INTO users (id, username, email, password_hash, full_name) VALUES (?, ?, ?, ?, ?)').run(
     userId,
+    normalizedUsername || null,
     normalizedEmail,
     passwordHash,
-    fullName.trim()
+    displayFullName
   );
 
   db.prepare(
-    `INSERT INTO profiles (id, user_id, slug, headline, college, branch, daily_focus, mission_note)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO profiles (id, user_id, slug, headline, college, branch, daily_focus, mission_note, notification_email)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     generateId(),
     userId,
@@ -83,50 +114,52 @@ router.post('/register', (req, res) => {
     college?.trim() || '',
     branch?.trim() || 'Electronics & Communication Engineering',
     '',
-    'Learn → Build → Connect → Innovate → Achieve'
+    'Learn → Build → Connect → Innovate → Achieve',
+    normalizedEmail || ''
   );
 
   db.prepare(
     `INSERT INTO notifications (id, user_id, title, message, type, link)
-     VALUES (?, ?, ?, ?, 'welcome', '/academy')`
+     VALUES (?, ?, ?, ?, 'welcome', '/settings')`
   ).run(
     generateId(),
     userId,
     'Welcome to NEXUS 2027',
-    'Your Personal Growth & Innovation OS is ready. Start by setting your 2027 daily focus or adding your existing skills.'
+    'Complete your profile and add your notification email in Profile & Settings to receive 8:00 AM & 8:00 PM daily digests.'
   );
 
-  const token = signToken({ sub: userId, email: normalizedEmail, name: fullName.trim() });
+  const token = signToken({ sub: userId, email: normalizedEmail || normalizedUsername, name: displayFullName });
   setAuthCookie(req, res, token);
 
   res.status(201).json({
-    user: { id: userId, email: normalizedEmail, fullName: fullName.trim() },
+    user: { id: userId, username: normalizedUsername, email: normalizedEmail || '', fullName: displayFullName },
     profileSlug: slug,
   });
 });
 
 router.post('/login', (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Valid email and password are required' });
+  const rawIdentifier = parsed.success
+    ? (parsed.data.identifier || parsed.data.username || parsed.data.email || '').trim().toLowerCase()
+    : '';
+  if (!parsed.success || !rawIdentifier) {
+    res.status(400).json({ error: 'Username (or email) and password are required' });
     return;
   }
 
-  const normalizedEmail = parsed.data.email.trim().toLowerCase();
   const db = getDb();
-
   const user = db
-    .prepare('SELECT id, email, password_hash, full_name FROM users WHERE email = ?')
-    .get(normalizedEmail) as
-    | { id: string; email: string; password_hash: string; full_name: string }
+    .prepare('SELECT id, username, email, password_hash, full_name FROM users WHERE username = ? OR email = ?')
+    .get(rawIdentifier, rawIdentifier) as
+    | { id: string; username: string | null; email: string | null; password_hash: string; full_name: string }
     | undefined;
 
   if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
-    res.status(401).json({ error: 'Invalid email or password' });
+    res.status(401).json({ error: 'Invalid username/email or password' });
     return;
   }
 
-  const token = signToken({ sub: user.id, email: user.email, name: user.full_name });
+  const token = signToken({ sub: user.id, email: user.email || user.username || '', name: user.full_name });
   setAuthCookie(req, res, token);
 
   const profile = db.prepare('SELECT slug FROM profiles WHERE user_id = ?').get(user.id) as
@@ -134,7 +167,7 @@ router.post('/login', (req, res) => {
     | undefined;
 
   res.json({
-    user: { id: user.id, email: user.email, fullName: user.full_name },
+    user: { id: user.id, username: user.username || '', email: user.email || '', fullName: user.full_name },
     profileSlug: profile?.slug || '',
   });
 });
@@ -154,17 +187,17 @@ router.get('/me', requireAuth, (req: AuthenticatedRequest, res) => {
 });
 
 router.post('/forgot-password', (req, res) => {
-  const schema = z.object({ email: z.string().email() });
+  const schema = z.object({ identifier: z.string().min(1).optional(), email: z.string().min(1).optional() });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Please provide a valid email address' });
+  const raw = parsed.success ? (parsed.data.identifier || parsed.data.email || '').trim().toLowerCase() : '';
+  if (!parsed.success || !raw) {
+    res.status(400).json({ error: 'Please provide your username or email address' });
     return;
   }
 
-  const normalizedEmail = parsed.data.email.trim().toLowerCase();
   const db = getDb();
-  const user = db.prepare('SELECT id, email FROM users WHERE email = ?').get(normalizedEmail) as
-    | { id: string; email: string }
+  const user = db.prepare('SELECT id, email FROM users WHERE email = ? OR username = ?').get(raw, raw) as
+    | { id: string; email: string | null }
     | undefined;
 
   if (!user) {

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
-import { ArrowRight, Lock, Mail, User, GraduationCap, Cpu, ShieldCheck, KeyRound } from 'lucide-react';
+import { ArrowRight, Lock, Mail, User, GraduationCap, Cpu, ShieldCheck, KeyRound, AtSign } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { GlassCard, inputClass, btnPrimary } from '../components/ui/Primitives';
@@ -10,6 +10,8 @@ type Mode = 'login' | 'register' | 'forgot' | 'reset';
 export function AuthPage() {
   const { login, register } = useAuth();
   const [mode, setMode] = useState<Mode>('login');
+  const [username, setUsername] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -28,18 +30,21 @@ export function AuthPage() {
     setLoading(true);
     try {
       if (mode === 'login') {
-        await login(email, password);
+        await login(identifier, password);
       } else if (mode === 'register') {
-        await register({ fullName, email, password, college, branch });
+        await register({
+          username,
+          password,
+          fullName: fullName.trim() || undefined,
+          email: email.trim() || undefined,
+          college,
+          branch,
+        });
       } else if (mode === 'forgot') {
         const res = await api.post<{ message: string; devResetToken?: string }>('/api/auth/forgot-password', {
-          email,
+          identifier,
         });
-        setInfo(
-          res.devResetToken
-            ? `${res.message} Local reset token: ${res.devResetToken}`
-            : res.message
-        );
+        setInfo(res.devResetToken ? `${res.message} Local reset token: ${res.devResetToken}` : res.message);
         if (res.devResetToken) {
           setResetToken(res.devResetToken);
           setMode('reset');
@@ -79,8 +84,8 @@ export function AuthPage() {
               Your Personal Growth &amp; Innovation Operating System.
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 mt-4 leading-relaxed">
-              Manage AI engineering mastery, Electronics &amp; Communication integration, real-world prototypes,
-              hackathons, college AI workshops, mentorship networking, and career readiness in one private workspace.
+              Sign in with your username and password, then configure your profile and email for automated 8:00 AM
+              morning progress briefs and 8:00 PM evening daily work analysis.
             </p>
           </div>
 
@@ -158,20 +163,54 @@ export function AuthPage() {
             <form onSubmit={handleSubmit} className="space-y-4">
               {mode === 'register' && (
                 <>
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">Full Name</label>
-                    <div className="relative">
-                      <User className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                      <input
-                        required
-                        value={fullName}
-                        onChange={(e) => setFullName(e.target.value)}
-                        placeholder="e.g., Dileep Kumar"
-                        className={`${inputClass} pl-9`}
-                      />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Username *
+                      </label>
+                      <div className="relative">
+                        <AtSign className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                        <input
+                          required
+                          minLength={3}
+                          value={username}
+                          onChange={(e) => setUsername(e.target.value)}
+                          placeholder="e.g., dileep_2027"
+                          className={`${inputClass} pl-9`}
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Full Name
+                      </label>
+                      <div className="relative">
+                        <User className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                        <input
+                          value={fullName}
+                          onChange={(e) => setFullName(e.target.value)}
+                          placeholder="e.g., Dileep Kumar"
+                          className={`${inputClass} pl-9`}
+                        />
+                      </div>
                     </div>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Email (Optional — can add later)
+                      </label>
+                      <div className="relative">
+                        <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                        <input
+                          type="email"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          placeholder="For 8 AM & 8 PM updates"
+                          className={`${inputClass} pl-9`}
+                        />
+                      </div>
+                    </div>
                     <div className="space-y-1.5">
                       <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                         College / University
@@ -186,30 +225,22 @@ export function AuthPage() {
                         />
                       </div>
                     </div>
-                    <div className="space-y-1.5">
-                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">Branch</label>
-                      <input
-                        value={branch}
-                        onChange={(e) => setBranch(e.target.value)}
-                        placeholder="ECE"
-                        className={inputClass}
-                      />
-                    </div>
                   </div>
                 </>
               )}
 
-              {mode !== 'reset' && (
+              {(mode === 'login' || mode === 'forgot') && (
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">Email Address</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Username or Email
+                  </label>
                   <div className="relative">
-                    <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                    <AtSign className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                     <input
-                      type="email"
                       required
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="you@domain.com"
+                      value={identifier}
+                      onChange={(e) => setIdentifier(e.target.value)}
+                      placeholder="Enter your username or email"
                       className={`${inputClass} pl-9`}
                     />
                   </div>
@@ -218,7 +249,7 @@ export function AuthPage() {
 
               {(mode === 'login' || mode === 'register') && (
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">Password</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">Password *</label>
                   <div className="relative">
                     <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
                     <input
@@ -268,9 +299,9 @@ export function AuthPage() {
                 {loading
                   ? 'Please wait...'
                   : mode === 'login'
-                  ? 'Enter Command Centre'
+                  ? 'Sign In to Workspace'
                   : mode === 'register'
-                  ? 'Create NEXUS 2027 Workspace'
+                  ? 'Create NEXUS 2027 Account'
                   : mode === 'forgot'
                   ? 'Generate Reset Token'
                   : 'Update Password'}

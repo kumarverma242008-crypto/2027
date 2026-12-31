@@ -5,6 +5,7 @@ import { getDb } from '../db/database.js';
 export interface AuthenticatedRequest extends Request {
   user?: {
     id: string;
+    username: string;
     email: string;
     fullName: string;
   };
@@ -29,8 +30,8 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
 
   const db = getDb();
   const user = db
-    .prepare('SELECT id, email, full_name FROM users WHERE id = ?')
-    .get(payload.sub) as { id: string; email: string; full_name: string } | undefined;
+    .prepare('SELECT id, username, email, full_name FROM users WHERE id = ?')
+    .get(payload.sub) as { id: string; username: string | null; email: string | null; full_name: string } | undefined;
 
   if (!user) {
     res.status(401).json({ error: 'User account not found' });
@@ -39,7 +40,8 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
 
   req.user = {
     id: user.id,
-    email: user.email,
+    username: user.username || '',
+    email: user.email || '',
     fullName: user.full_name,
   };
   next();

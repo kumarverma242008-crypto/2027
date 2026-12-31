@@ -137,6 +137,8 @@ router.get('/', (req: AuthenticatedRequest, res) => {
       ? {
           ...profile,
           public_enabled: Boolean(profile.public_enabled),
+          morning_digest_enabled: Boolean(profile.morning_digest_enabled),
+          evening_digest_enabled: Boolean(profile.evening_digest_enabled),
           public_sections: safeJson(profile.public_sections_json, {}),
         }
       : null,
@@ -158,6 +160,16 @@ router.patch('/', (req: AuthenticatedRequest, res) => {
       req.user!.id
     );
   }
+  if (typeof b.notification_email === 'string' && b.notification_email.trim()) {
+    const cleanEmail = b.notification_email.trim().toLowerCase();
+    const emailTaken = db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(cleanEmail, req.user!.id);
+    if (!emailTaken) {
+      db.prepare(`UPDATE users SET email = COALESCE(NULLIF(email, ''), ?), updated_at = datetime('now') WHERE id = ?`).run(
+        cleanEmail,
+        req.user!.id
+      );
+    }
+  }
 
   let nextSlug = existing.slug;
   if (typeof b.slug === 'string' && b.slug.trim()) {
@@ -176,7 +188,9 @@ router.patch('/', (req: AuthenticatedRequest, res) => {
     `UPDATE profiles SET
       slug = ?, headline = ?, bio = ?, career_vision = ?, avatar_url = ?, college = ?, degree = ?,
       branch = ?, graduation_year = ?, location = ?, linkedin_url = ?, github_url = ?, website_url = ?,
-      public_enabled = ?, public_sections_json = ?, daily_focus = ?, mission_note = ?, updated_at = datetime('now')
+      public_enabled = ?, public_sections_json = ?, daily_focus = ?, mission_note = ?,
+      notification_email = ?, digest_timezone = ?, morning_digest_enabled = ?, morning_digest_time = ?,
+      evening_digest_enabled = ?, evening_digest_time = ?, updated_at = datetime('now')
      WHERE user_id = ?`
   ).run(
     nextSlug,
@@ -196,6 +210,20 @@ router.patch('/', (req: AuthenticatedRequest, res) => {
     b.public_sections ? JSON.stringify(b.public_sections) : existing.public_sections_json,
     b.daily_focus ?? existing.daily_focus,
     b.mission_note ?? existing.mission_note,
+    typeof b.notification_email === 'string' ? b.notification_email.trim().toLowerCase() : existing.notification_email,
+    b.digest_timezone ?? existing.digest_timezone,
+    typeof b.morning_digest_enabled === 'boolean'
+      ? b.morning_digest_enabled
+        ? 1
+        : 0
+      : existing.morning_digest_enabled,
+    b.morning_digest_time ?? existing.morning_digest_time,
+    typeof b.evening_digest_enabled === 'boolean'
+      ? b.evening_digest_enabled
+        ? 1
+        : 0
+      : existing.evening_digest_enabled,
+    b.evening_digest_time ?? existing.evening_digest_time,
     req.user!.id
   );
 
@@ -204,6 +232,8 @@ router.patch('/', (req: AuthenticatedRequest, res) => {
     profile: {
       ...updated,
       public_enabled: Boolean(updated.public_enabled),
+      morning_digest_enabled: Boolean(updated.morning_digest_enabled),
+      evening_digest_enabled: Boolean(updated.evening_digest_enabled),
       public_sections: safeJson(updated.public_sections_json, {}),
     },
   });

@@ -14,6 +14,7 @@ import careerCrmRoutes from './routes/careerCrm.js';
 import reviewsRoutes from './routes/reviews.js';
 import mentorRoutes from './routes/mentor.js';
 import profileRoutes, { publicProfileRouter } from './routes/profile.js';
+import digestRoutes from './routes/digests.js';
 
 export function createApp() {
   getDb();
@@ -45,6 +46,7 @@ export function createApp() {
   app.use('/api/reviews', reviewsRoutes);
   app.use('/api/mentor', mentorRoutes);
   app.use('/api/profile', profileRoutes);
+  app.use('/api/digests', digestRoutes);
   app.use('/api/public', publicProfileRouter);
 
   // Serve built frontend in production

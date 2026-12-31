@@ -221,7 +221,57 @@ async function runTests() {
     assert.equal(backupRes.data.platform, 'NEXUS 2027');
     assert.equal(backupRes.data.projects.length, 1);
 
-    console.log('ALL NEXUS 2027 API INTEGRATION TESTS PASSED (14/14 assertions)');
+    // 15. Username-only registration, login, notification email & 8AM/8PM Digests
+    await req('POST', '/api/auth/logout');
+    cookieJar = '';
+
+    const userOnlyReg = await req('POST', '/api/auth/register', {
+      username: 'arjun_ece',
+      password: 'UsernamePass2027!',
+      fullName: 'Arjun Verma',
+    });
+    assert.equal(userOnlyReg.status, 201);
+    assert.equal(userOnlyReg.data.user.username, 'arjun_ece');
+
+    await req('POST', '/api/auth/logout');
+    cookieJar = '';
+
+    const userLogin = await req('POST', '/api/auth/login', {
+      identifier: 'arjun_ece',
+      password: 'UsernamePass2027!',
+    });
+    assert.equal(userLogin.status, 200);
+    assert.equal(userLogin.data.user.username, 'arjun_ece');
+
+    await req('PATCH', '/api/profile', {
+      notification_email: 'arjun.digest@example.com',
+      digest_timezone: 'Asia/Kolkata',
+      daily_focus: 'Complete RTL ALU simulation',
+    });
+
+    await req('POST', '/api/workspace/tasks', {
+      title: 'Simulate 4-bit ALU in Verilog',
+      scheduled_for_today: true,
+    });
+
+    const morningPreview = await req('GET', '/api/digests/preview?type=morning');
+    assert.equal(morningPreview.status, 200);
+    assert.ok(morningPreview.data.digest.text.includes('8:00 AM MORNING PROGRESS'));
+    assert.ok(morningPreview.data.digest.text.includes('Simulate 4-bit ALU in Verilog'));
+
+    const eveningPreview = await req('GET', '/api/digests/preview?type=evening');
+    assert.equal(eveningPreview.status, 200);
+    assert.ok(eveningPreview.data.digest.text.includes('8:00 PM EVENING DAILY WORK ANALYSIS'));
+
+    const sendTest = await req('POST', '/api/digests/send-test', { type: 'morning' });
+    assert.equal(sendTest.status, 200);
+    assert.equal(sendTest.data.recipient, 'arjun.digest@example.com');
+
+    const logsRes = await req('GET', '/api/digests/logs');
+    assert.equal(logsRes.status, 200);
+    assert.equal(logsRes.data.logs.length, 1);
+
+    console.log('ALL NEXUS 2027 API INTEGRATION TESTS PASSED (15/15 assertions)');
   } finally {
     server.close();
     closeDb();
