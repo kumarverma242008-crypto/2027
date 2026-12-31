@@ -61,6 +61,11 @@ export class ModularSpeechEngine {
       return false;
     }
 
+    if (!window.isSecureContext && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
+      callbacks.onError?.('Microphone requires HTTPS or localhost. Please open the HTTPS site or type below.');
+      return false;
+    }
+
     // Interrupt any currently playing TTS immediately
     this.stopSpeaking();
 
@@ -74,6 +79,11 @@ export class ModularSpeechEngine {
       this.recognition = rec;
 
       let finalCaptured = '';
+
+      rec.onstart = () => {
+        // Start optional waveform analyser only after SpeechRecognition acquires the mic cleanly
+        void this.startMicWaveform(callbacks.onAudioLevel);
+      };
 
       rec.onresult = (event: any) => {
         let interim = '';
@@ -92,7 +102,9 @@ export class ModularSpeechEngine {
       rec.onerror = (event: any) => {
         const code = event?.error || 'speech_error';
         if (code === 'not-allowed' || code === 'service-not-allowed') {
-          callbacks.onError?.('Microphone permission denied. Please allow mic access or use text input.');
+          callbacks.onError?.(
+            'Microphone access is blocked by your browser. Click the site settings/lock icon next to the URL, allow Microphone, and try again — or use text input.'
+          );
         } else if (code === 'no-speech') {
           callbacks.onError?.('No speech detected. Please speak closer to the mic or type your message.');
         } else if (code === 'audio-capture') {
@@ -109,7 +121,6 @@ export class ModularSpeechEngine {
       };
 
       rec.start();
-      void this.startMicWaveform(callbacks.onAudioLevel);
       return true;
     } catch (err: any) {
       this.cleanupAudioAnalyser();
