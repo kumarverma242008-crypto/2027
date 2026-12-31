@@ -1,14 +1,37 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { ArrowRight, Lock, Mail, User, GraduationCap, Cpu, ShieldCheck, KeyRound, AtSign } from 'lucide-react';
+import {
+  ArrowRight,
+  Lock,
+  Mail,
+  User,
+  GraduationCap,
+  Cpu,
+  ShieldCheck,
+  KeyRound,
+  AtSign,
+  Database,
+  Eye,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { GlassCard, inputClass, btnPrimary } from '../components/ui/Primitives';
 
 type Mode = 'login' | 'register' | 'forgot' | 'reset';
 
-export function AuthPage() {
+export interface AuthStatusPayload {
+  dbConfigured: boolean;
+  dbMode: 'postgres' | 'sqlite' | 'unconfigured';
+  hasOwner: boolean;
+  ownerSlug: string | null;
+  publicEnabled: boolean;
+  allowMultiUser: boolean;
+}
+
+export function AuthPage({ initialStatus }: { initialStatus?: AuthStatusPayload | null }) {
   const { login, register } = useAuth();
+  const [status, setStatus] = useState<AuthStatusPayload | null>(initialStatus ?? null);
   const [mode, setMode] = useState<Mode>('login');
   const [username, setUsername] = useState('');
   const [identifier, setIdentifier] = useState('');
@@ -22,6 +45,30 @@ export function AuthPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
+
+  useEffect(() => {
+    if (initialStatus) {
+      setStatus(initialStatus);
+      if (initialStatus.dbConfigured && !initialStatus.hasOwner) {
+        setMode('register');
+      } else {
+        setMode('login');
+      }
+      return;
+    }
+    api
+      .get<AuthStatusPayload>('/api/auth/status')
+      .then((s) => {
+        setStatus(s);
+        if (s.dbConfigured && !s.hasOwner) {
+          setMode('register');
+        }
+      })
+      .catch(() => {});
+  }, [initialStatus]);
+
+  const canRegister = !status || (status.dbConfigured && (!status.hasOwner || status.allowMultiUser));
+  const ownerClaimMode = Boolean(status?.dbConfigured && !status?.hasOwner);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -44,7 +91,7 @@ export function AuthPage() {
         const res = await api.post<{ message: string; devResetToken?: string }>('/api/auth/forgot-password', {
           identifier,
         });
-        setInfo(res.devResetToken ? `${res.message} Local reset token: ${res.devResetToken}` : res.message);
+        setInfo(res.devResetToken ? `${res.message} Reset token: ${res.devResetToken}` : res.message);
         if (res.devResetToken) {
           setResetToken(res.devResetToken);
           setMode('reset');
@@ -84,8 +131,9 @@ export function AuthPage() {
               Your Personal Growth &amp; Innovation Operating System.
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 mt-4 leading-relaxed">
-              Sign in with your username and password, then configure your profile and email for automated 8:00 AM
-              morning progress briefs and 8:00 PM evening daily work analysis.
+              {status?.hasOwner
+                ? 'This private workspace is locked to the portfolio owner. Public visitors can preview your published portfolio read-only, while only your password grants editing and AI Agent access.'
+                : 'Claim your Owner Account once, then manage your AI learning, ECE engineering, projects, and automated 8:00 AM / 8:00 PM email digests.'}
             </p>
           </div>
 
@@ -98,9 +146,21 @@ export function AuthPage() {
                 Learn &rarr; Build &rarr; Connect &rarr; Innovate &rarr; Achieve
               </div>
             </div>
+
+            {status?.hasOwner && status?.publicEnabled && (
+              <Link
+                to="/"
+                className="inline-flex items-center gap-2 text-xs font-semibold text-cyan-600 dark:text-cyan-300 hover:underline"
+              >
+                <Eye className="w-4 h-4" /> View Public Portfolio Preview (Read-Only)
+              </Link>
+            )}
+
             <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
               <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
-              <span>Private database persistence with controlled public portfolio sharing.</span>
+              <span>
+                Single-owner security · {status?.dbMode === 'postgres' ? 'PostgreSQL Persistent Storage' : status?.dbMode === 'sqlite' ? 'Local SQLite Storage' : 'Database Setup Required'}
+              </span>
             </div>
           </div>
         </motion.div>
@@ -113,41 +173,58 @@ export function AuthPage() {
           className="lg:col-span-6"
         >
           <GlassCard className="p-8 h-full flex flex-col justify-center rounded-3xl">
-            <div className="flex items-center gap-2 mb-6 border-b border-slate-200 dark:border-slate-800 pb-4">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('login');
-                  setError('');
-                }}
-                className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
-                  mode === 'login'
-                    ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-300'
-                    : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('register');
-                  setError('');
-                }}
-                className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
-                  mode === 'register'
-                    ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-300'
-                    : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                Create Account
-              </button>
-              {(mode === 'forgot' || mode === 'reset') && (
-                <span className="px-3 py-1.5 rounded-lg text-sm font-medium bg-blue-500/15 text-blue-600 dark:text-blue-300">
-                  Password Recovery
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-6 border-b border-slate-200 dark:border-slate-800 pb-4">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('login');
+                    setError('');
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+                    mode === 'login'
+                      ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-300'
+                      : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Owner Sign In
+                </button>
+                {canRegister && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('register');
+                      setError('');
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+                      mode === 'register'
+                        ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-300'
+                        : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {ownerClaimMode ? 'Claim Owner Account' : 'Create Account'}
+                  </button>
+                )}
+              </div>
+              {status?.hasOwner && !status.allowMultiUser && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
+                  <Lock className="w-3 h-3" /> Registration Locked
                 </span>
               )}
             </div>
+
+            {status && !status.dbConfigured && (
+              <div className="mb-4 p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200 space-y-1">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <Database className="w-4 h-4 shrink-0" /> PostgreSQL Database Required on Vercel
+                </div>
+                <p>
+                  No <code>DATABASE_URL</code> / <code>POSTGRES_URL</code> is configured in this deployment. Add a free
+                  Neon or Supabase Postgres database in Vercel Storage / Environment Variables and redeploy so accounts
+                  and progress save permanently.
+                </p>
+              </div>
+            )}
 
             {error && (
               <div className="mb-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-600 dark:text-rose-300">
@@ -161,7 +238,7 @@ export function AuthPage() {
             )}
 
             <form onSubmit={handleSubmit} className="space-y-4">
-              {mode === 'register' && (
+              {mode === 'register' && canRegister && (
                 <>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="space-y-1.5">
@@ -247,7 +324,7 @@ export function AuthPage() {
                 </div>
               )}
 
-              {(mode === 'login' || mode === 'register') && (
+              {(mode === 'login' || (mode === 'register' && canRegister)) && (
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">Password *</label>
                   <div className="relative">
@@ -295,13 +372,19 @@ export function AuthPage() {
                 </>
               )}
 
-              <button type="submit" disabled={loading} className={`${btnPrimary} w-full py-2.5`}>
+              <button
+                type="submit"
+                disabled={loading || (status !== null && !status.dbConfigured)}
+                className={`${btnPrimary} w-full py-2.5`}
+              >
                 {loading
                   ? 'Please wait...'
                   : mode === 'login'
-                  ? 'Sign In to Workspace'
+                  ? 'Sign In to Owner Workspace'
                   : mode === 'register'
-                  ? 'Create NEXUS 2027 Account'
+                  ? ownerClaimMode
+                    ? 'Claim Owner Account'
+                    : 'Create NEXUS 2027 Account'
                   : mode === 'forgot'
                   ? 'Generate Reset Token'
                   : 'Update Password'}
@@ -316,7 +399,7 @@ export function AuthPage() {
                 </button>
               ) : (
                 <button type="button" onClick={() => setMode('login')} className="hover:text-cyan-500">
-                  Back to Sign In
+                  Back to Owner Sign In
                 </button>
               )}
               {mode === 'forgot' && (

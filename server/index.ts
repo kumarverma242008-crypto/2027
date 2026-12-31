@@ -5,7 +5,7 @@ import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import path from 'node:path';
 import fs from 'node:fs';
-import { getDb } from './db/database.js';
+import { ensureDbReady, getDatabaseMode, isDatabaseConfigured } from './db/database.js';
 import authRoutes from './routes/auth.js';
 import dashboardRoutes from './routes/dashboard.js';
 import learningRoutes from './routes/learning.js';
@@ -18,7 +18,11 @@ import digestRoutes from './routes/digests.js';
 import agentRoutes from './routes/agent.js';
 
 export function createApp() {
-  getDb();
+  if (isDatabaseConfigured()) {
+    void ensureDbReady().catch((err) => {
+      console.error('Database initialization warning:', err?.message || err);
+    });
+  }
 
   const app = express();
   app.use(
@@ -36,7 +40,13 @@ export function createApp() {
   app.use(cookieParser());
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', platform: 'NEXUS 2027', timestamp: new Date().toISOString() });
+    res.json({
+      status: 'ok',
+      platform: 'NEXUS 2027',
+      databaseConfigured: isDatabaseConfigured(),
+      databaseMode: getDatabaseMode(),
+      timestamp: new Date().toISOString(),
+    });
   });
 
   app.use('/api/auth', authRoutes);
@@ -74,8 +84,15 @@ const isDirectRun =
 
 if (isDirectRun) {
   const port = Number(process.env.PORT || 3001);
-  const app = createApp();
-  app.listen(port, () => {
-    console.log(`NEXUS 2027 API running on http://localhost:${port}`);
-  });
+  ensureDbReady()
+    .then(() => {
+      const app = createApp();
+      app.listen(port, () => {
+        console.log(`NEXUS 2027 API running on http://localhost:${port}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to initialize database:', err);
+      process.exit(1);
+    });
 }

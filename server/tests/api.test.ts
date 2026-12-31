@@ -9,9 +9,10 @@ process.env.SQLITE_PATH = testDbPath;
 process.env.NODE_ENV = 'test';
 
 import { createApp } from '../index.js';
-import { closeDb } from '../db/database.js';
+import { closeDb, ensureDbReady } from '../db/database.js';
 
 async function runTests() {
+  await ensureDbReady();
   const app = createApp();
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -44,16 +45,21 @@ async function runTests() {
   }
 
   try {
-    // 1. Health
+    // 1. Health & Auth Status before owner registration
     const health = await req('GET', '/api/health');
     assert.equal(health.status, 200);
     assert.equal(health.data.platform, 'NEXUS 2027');
+
+    const statusBefore = await req('GET', '/api/auth/status');
+    assert.equal(statusBefore.status, 200);
+    assert.equal(statusBefore.data.dbConfigured, true);
+    assert.equal(statusBefore.data.hasOwner, false);
 
     // 2. Unauthenticated rejection
     const unauth = await req('GET', '/api/dashboard/overview');
     assert.equal(unauth.status, 401);
 
-    // 3. Register
+    // 3. Register Owner
     const reg = await req('POST', '/api/auth/register', {
       fullName: 'Dileep Kumar',
       email: 'dileep@example.com',
@@ -63,6 +69,18 @@ async function runTests() {
     });
     assert.equal(reg.status, 201);
     assert.equal(reg.data.profileSlug, 'dileep-kumar');
+
+    // Single-owner security check: strangers cannot create a 2nd account by default
+    const secondReg = await req('POST', '/api/auth/register', {
+      username: 'intruder',
+      password: 'StrongPassword123!',
+    });
+    assert.equal(secondReg.status, 403);
+
+    const statusAfter = await req('GET', '/api/auth/status');
+    assert.equal(statusAfter.status, 200);
+    assert.equal(statusAfter.data.hasOwner, true);
+    assert.equal(statusAfter.data.ownerSlug, 'dileep-kumar');
 
     // 4. Verify fresh dashboard starts with ZERO fake progress/courses/projects
     const freshDash = await req('GET', '/api/dashboard/overview');
@@ -205,7 +223,7 @@ async function runTests() {
     assert.ok(dashAfter.data.analytics.overallProgress > 0);
     assert.ok(dashAfter.data.analytics.recentAchievements.length >= 4);
 
-    // 13. Public Profile privacy check (no auth cookie!)
+    // 13. Public Profile & Featured Preview privacy check (no auth cookie!)
     const pubRes = await fetch(`${baseUrl}/api/public/profile/dileep-kumar`);
     assert.equal(pubRes.status, 200);
     const pubText = await pubRes.text();
@@ -215,13 +233,20 @@ async function runTests() {
     assert.ok(!pubText.includes('PRIVATE_NOTE_DO_NOT_EXPOSE'));
     assert.ok(!pubText.includes('Qualcomm'));
 
+    const featuredRes = await fetch(`${baseUrl}/api/public/featured`);
+    assert.equal(featuredRes.status, 200);
+    const featuredJson = (await featuredRes.json()) as any;
+    assert.equal(featuredJson.profile.slug, 'dileep-kumar');
+    assert.equal(featuredJson.projects.length, 1);
+
     // 14. Backup Export
     const backupRes = await req('GET', '/api/profile/backup/export');
     assert.equal(backupRes.status, 200);
     assert.equal(backupRes.data.platform, 'NEXUS 2027');
     assert.equal(backupRes.data.projects.length, 1);
 
-    // 15. Username-only registration, login, notification email & 8AM/8PM Digests
+    // 15. Username-only registration (with explicit multi-user test toggle), login, notification email & 8AM/8PM Digests
+    process.env.ALLOW_MULTI_USER = 'true';
     await req('POST', '/api/auth/logout');
     cookieJar = '';
 
@@ -271,7 +296,14 @@ async function runTests() {
     assert.equal(logsRes.status, 200);
     assert.equal(logsRes.data.logs.length, 1);
 
-    // 16. Action-Capable AI Agent: create project, schedule daily tasks, organize info, answer schedule Q&A
+    // 16. Action-Capable & Continuous AI Agent: live status update, create project, schedule tasks, history persistence
+    const liveStatusRes = await req('POST', '/api/agent/chat', {
+      message: 'I am currently working on building my Edge TinyML audio pipeline for ESP32',
+    });
+    assert.equal(liveStatusRes.status, 201);
+    assert.ok(liveStatusRes.data.actions.some((a: any) => a.tool === 'set_daily_focus'));
+    assert.ok(liveStatusRes.data.actions.some((a: any) => a.tool === 'log_learning_session'));
+
     const agentProj = await req('POST', '/api/agent/chat', {
       message: 'Create a new project called Autonomous Rover Vision using ESP32 and AI',
     });
@@ -291,6 +323,10 @@ async function runTests() {
     assert.ok(agentScheduleQ.data.reply.includes('Autonomous Rover Vision'));
     assert.ok(agentScheduleQ.data.reply.includes('verify UART driver'));
 
+    const agentHistory = await req('GET', '/api/agent/history');
+    assert.equal(agentHistory.status, 200);
+    assert.ok(agentHistory.data.messages.length >= 8);
+
     // 17. Strict Viewer Isolation: private projects stay hidden & disabling public_enabled hides portfolio
     const arjunSlug = userLogin.data.profileSlug;
     const arjunPubBefore = await fetch(`${baseUrl}/api/public/profile/${arjunSlug}`);
@@ -308,10 +344,10 @@ async function runTests() {
     const unauthAgent = await req('POST', '/api/agent/chat', { message: 'hello' });
     assert.equal(unauthAgent.status, 401);
 
-    console.log('ALL NEXUS 2027 API INTEGRATION TESTS PASSED (17/17 assertions)');
+    console.log('ALL NEXUS 2027 API INTEGRATION TESTS PASSED (19/19 assertions)');
   } finally {
     server.close();
-    closeDb();
+    await closeDb();
     for (const ext of ['', '-wal', '-shm']) {
       if (fs.existsSync(testDbPath + ext)) fs.unlinkSync(testDbPath + ext);
     }

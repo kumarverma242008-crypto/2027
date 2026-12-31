@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, Link } from 'react-router-dom';
 import {
   Cpu,
   Github,
@@ -13,26 +13,37 @@ import {
   Sparkles,
   Sun,
   Moon,
+  Lock,
+  LayoutDashboard,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useTheme } from '../context/ThemeContext';
-import { GlassCard, Badge, ProgressBar, SkeletonBlock } from '../components/ui/Primitives';
+import { useAuth } from '../context/AuthContext';
+import { GlassCard, Badge, ProgressBar, SkeletonBlock, btnSecondary } from '../components/ui/Primitives';
 
-export function PublicProfilePage() {
+export function PublicProfilePage({ featured = false }: { featured?: boolean }) {
   const { slug } = useParams<{ slug: string }>();
   const { theme, toggleTheme } = useTheme();
+  const { user } = useAuth();
   const [data, setData] = useState<any>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (!slug) return;
+    const endpoint = featured
+      ? '/api/public/featured'
+      : slug
+      ? `/api/public/profile/${encodeURIComponent(slug)}`
+      : null;
+    if (!endpoint) return;
+    setLoading(true);
+    setError('');
     api
-      .get<any>(`/api/public/profile/${encodeURIComponent(slug)}`)
+      .get<any>(endpoint)
       .then(setData)
       .catch((err) => setError(err.message || 'Public profile not available'))
       .finally(() => setLoading(false));
-  }, [slug]);
+  }, [slug, featured]);
 
   if (loading) {
     return (
@@ -46,12 +57,18 @@ export function PublicProfilePage() {
   if (error || !data) {
     return (
       <div className="min-h-screen nexus-backdrop flex items-center justify-center p-6">
-        <GlassCard className="p-8 max-w-md text-center space-y-3">
+        <GlassCard className="p-8 max-w-md text-center space-y-4">
           <Cpu className="w-8 h-8 text-cyan-500 mx-auto" />
           <h1 className="text-xl font-bold">Portfolio Unavailable</h1>
           <p className="text-xs text-slate-500">
-            {error || 'This public portfolio is either private or does not exist. Viewers can only see portfolios explicitly published by the owner.'}
+            {error ||
+              'This public portfolio is either private or does not exist. Viewers can only see portfolios explicitly published by the owner.'}
           </p>
+          <div className="pt-2">
+            <Link to="/login" className={`${btnSecondary} text-xs inline-flex items-center gap-1.5`}>
+              <Lock className="w-3.5 h-3.5" /> Owner Sign In
+            </Link>
+          </div>
         </GlassCard>
       </div>
     );
@@ -64,18 +81,39 @@ export function PublicProfilePage() {
   return (
     <div className="min-h-screen nexus-backdrop pb-16">
       <header className="border-b border-slate-200/80 dark:border-slate-800/80 bg-white/80 dark:bg-[#060913]/80 backdrop-blur-xl sticky top-0 z-20">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs font-mono text-cyan-600 dark:text-cyan-400">
-            <Cpu className="w-4 h-4" /> NEXUS 2027 · Verified Engineering Portfolio
+            <Cpu className="w-4 h-4 shrink-0" />
+            <span>NEXUS 2027 · Public Engineering Portfolio</span>
+            <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full bg-slate-200/70 dark:bg-slate-800 text-[10px] text-slate-600 dark:text-slate-300">
+              Read-Only Preview
+            </span>
           </div>
-          <button
-            type="button"
-            onClick={toggleTheme}
-            className="p-2 rounded-xl border border-slate-200 dark:border-slate-800"
-            aria-label="Toggle theme"
-          >
-            {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
-          </button>
+          <div className="flex items-center gap-2">
+            {user ? (
+              <Link
+                to="/"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-xs font-semibold text-cyan-600 dark:text-cyan-300 hover:bg-cyan-500/20"
+              >
+                <LayoutDashboard className="w-3.5 h-3.5" /> Open Owner Workspace
+              </Link>
+            ) : (
+              <Link
+                to="/login"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-semibold hover:border-cyan-500/40"
+              >
+                <Lock className="w-3.5 h-3.5 text-cyan-500" /> Owner Sign In
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="p-2 rounded-xl border border-slate-200 dark:border-slate-800"
+              aria-label="Toggle theme"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -144,6 +182,17 @@ export function PublicProfilePage() {
             )}
           </div>
         </GlassCard>
+
+        {projects.length === 0 &&
+          aiAndOtherSkills.length === 0 &&
+          eceSkills.length === 0 &&
+          hackathons.length === 0 &&
+          workshops.length === 0 &&
+          courses.length === 0 && (
+            <GlassCard className="p-8 text-center text-sm text-slate-500">
+              No projects or skills have been published yet. Sign in as the owner to mark items as public.
+            </GlassCard>
+          )}
 
         {/* Projects */}
         {projects.length > 0 && (

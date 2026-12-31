@@ -1,9 +1,10 @@
-import React from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import React, { useState, useEffect } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
+import { api } from './lib/api';
 import { AppShell } from './components/layout/AppShell';
-import { AuthPage } from './pages/AuthPage';
+import { AuthPage, type AuthStatusPayload } from './pages/AuthPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { AcademyPage } from './pages/AcademyPage';
 import { EceLabPage } from './pages/EceLabPage';
@@ -21,10 +22,42 @@ import { SettingsPage } from './pages/SettingsPage';
 import { PublicProfilePage } from './pages/PublicProfilePage';
 import { SkeletonBlock } from './components/ui/Primitives';
 
+function LoginRoute() {
+  const { user, loading } = useAuth();
+  if (loading) {
+    return (
+      <div className="min-h-screen nexus-backdrop p-8 max-w-5xl mx-auto space-y-4">
+        <SkeletonBlock className="h-16" />
+        <SkeletonBlock className="h-64" />
+      </div>
+    );
+  }
+  if (user) {
+    return <Navigate to="/" replace />;
+  }
+  return <AuthPage />;
+}
+
 function ProtectedRoutes() {
   const { user, loading } = useAuth();
+  const location = useLocation();
+  const [authStatus, setAuthStatus] = useState<AuthStatusPayload | null>(null);
+  const [statusLoading, setStatusLoading] = useState(true);
 
-  if (loading) {
+  useEffect(() => {
+    if (user) {
+      setStatusLoading(false);
+      return;
+    }
+    setStatusLoading(true);
+    api
+      .get<AuthStatusPayload>('/api/auth/status')
+      .then(setAuthStatus)
+      .catch(() => setAuthStatus(null))
+      .finally(() => setStatusLoading(false));
+  }, [user]);
+
+  if (loading || (!user && statusLoading)) {
     return (
       <div className="min-h-screen nexus-backdrop p-8 max-w-5xl mx-auto space-y-4">
         <SkeletonBlock className="h-16" />
@@ -34,7 +67,11 @@ function ProtectedRoutes() {
   }
 
   if (!user) {
-    return <AuthPage />;
+    // Public visitors arriving at `/` directly see the Owner's Read-Only Public Portfolio Preview
+    if (location.pathname === '/' && authStatus?.dbConfigured && authStatus?.hasOwner && authStatus?.publicEnabled) {
+      return <PublicProfilePage featured />;
+    }
+    return <AuthPage initialStatus={authStatus} />;
   }
 
   return (
@@ -67,6 +104,7 @@ export function App() {
         <BrowserRouter>
           <Routes>
             <Route path="/profile/:slug" element={<PublicProfilePage />} />
+            <Route path="/login" element={<LoginRoute />} />
             <Route path="/*" element={<ProtectedRoutes />} />
           </Routes>
         </BrowserRouter>

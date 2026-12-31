@@ -1,4 +1,4 @@
-import { getDb } from '../db/database.js';
+import { dbAll, dbGet, dbRun } from '../db/database.js';
 import { generateId } from '../utils/crypto.js';
 
 interface AchievementRule {
@@ -136,142 +136,79 @@ const ACHIEVEMENT_RULES: AchievementRule[] = [
   },
 ];
 
-export function evaluateAchievements(userId: string): void {
-  const db = getDb();
-
-  const coursesCompleted = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM courses WHERE user_id = ? AND (status = 'completed' OR completion_pct >= 100)`)
-      .get(userId) as { c: number }
-  ).c;
-
-  const certificatesEarned = (
-    db.prepare(`SELECT COUNT(*) as c FROM courses WHERE user_id = ? AND certificate_earned = 1`).get(userId) as {
-      c: number;
-    }
-  ).c;
-
-  const skillsCount = (
-    db.prepare(`SELECT COUNT(*) as c FROM skills WHERE user_id = ?`).get(userId) as { c: number }
-  ).c;
-
-  const eceSkillsCount = (
-    db.prepare(`SELECT COUNT(*) as c FROM skills WHERE user_id = ? AND domain = 'ece'`).get(userId) as { c: number }
-  ).c;
-
-  const projectsCount = (
-    db.prepare(`SELECT COUNT(*) as c FROM projects WHERE user_id = ?`).get(userId) as { c: number }
-  ).c;
-
-  const prototypesOrPublishedProjects = (
-    db
-      .prepare(
-        `SELECT COUNT(*) as c FROM projects WHERE user_id = ? AND stage IN ('prototype', 'final_product', 'published')`
-      )
-      .get(userId) as { c: number }
-  ).c;
-
-  const hackathonsSubmitted = (
-    db
-      .prepare(
-        `SELECT COUNT(*) as c FROM hackathons WHERE user_id = ? AND status IN ('submitted', 'shortlisted', 'finalist', 'winner', 'completed')`
-      )
-      .get(userId) as { c: number }
-  ).c;
-
-  const hackathonsWonOrFinalist = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM hackathons WHERE user_id = ? AND status IN ('finalist', 'winner')`)
-      .get(userId) as { c: number }
-  ).c;
-
-  const workshopsCompleted = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM workshops WHERE user_id = ? AND status = 'completed'`)
-      .get(userId) as { c: number }
-  ).c;
-
-  const workshopTotalAttendance = (
-    db
-      .prepare(`SELECT COALESCE(SUM(attendance_count), 0) as s FROM workshops WHERE user_id = ? AND status = 'completed'`)
-      .get(userId) as { s: number }
-  ).s;
-
-  const contactsCount = (
-    db.prepare(`SELECT COUNT(*) as c FROM contacts WHERE user_id = ?`).get(userId) as { c: number }
-  ).c;
-
-  const mentorshipConnections = (
-    db
-      .prepare(`SELECT COUNT(*) as c FROM contacts WHERE user_id = ? AND stage IN ('mentorship', 'collaboration')`)
-      .get(userId) as { c: number }
-  ).c;
-
-  const careerApplications = (
-    db
-      .prepare(
-        `SELECT COUNT(*) as c FROM career_applications WHERE user_id = ? AND status IN ('applied', 'assessment', 'interview', 'selected')`
-      )
-      .get(userId) as { c: number }
-  ).c;
-
-  const dailyReviewsCount = (
-    db.prepare(`SELECT COUNT(*) as c FROM daily_reviews WHERE user_id = ?`).get(userId) as { c: number }
-  ).c;
-
-  const learningMinutes = (
-    db
-      .prepare(`SELECT COALESCE(SUM(duration_minutes), 0) as m FROM learning_logs WHERE user_id = ?`)
-      .get(userId) as { m: number }
-  ).m;
-
-  const completedGoals = (
-    db.prepare(`SELECT COUNT(*) as c FROM goals WHERE user_id = ? AND status = 'completed'`).get(userId) as { c: number }
-  ).c;
+export async function evaluateAchievements(userId: string): Promise<void> {
+  const [
+    coursesCompletedRow,
+    certificatesRow,
+    skillsCountRow,
+    eceSkillsRow,
+    projectsCountRow,
+    protoRow,
+    hackSubRow,
+    hackFinRow,
+    wsDoneRow,
+    wsAttRow,
+    contactsRow,
+    mentorRow,
+    careerRow,
+    reviewsRow,
+    minutesRow,
+    goalsRow,
+    existingRows,
+  ] = await Promise.all([
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM courses WHERE user_id = ? AND (status = 'completed' OR completion_pct >= 100)`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM courses WHERE user_id = ? AND certificate_earned = 1`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM skills WHERE user_id = ?`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM skills WHERE user_id = ? AND domain = 'ece'`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM projects WHERE user_id = ?`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM projects WHERE user_id = ? AND stage IN ('prototype', 'final_product', 'published')`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM hackathons WHERE user_id = ? AND status IN ('submitted', 'shortlisted', 'finalist', 'winner', 'completed')`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM hackathons WHERE user_id = ? AND status IN ('finalist', 'winner')`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM workshops WHERE user_id = ? AND status = 'completed'`, [userId]),
+    dbGet<{ s: number }>(`SELECT COALESCE(SUM(attendance_count), 0) as s FROM workshops WHERE user_id = ? AND status = 'completed'`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM contacts WHERE user_id = ?`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM contacts WHERE user_id = ? AND stage IN ('mentorship', 'collaboration')`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM career_applications WHERE user_id = ? AND status IN ('applied', 'assessment', 'interview', 'selected')`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM daily_reviews WHERE user_id = ?`, [userId]),
+    dbGet<{ m: number }>(`SELECT COALESCE(SUM(duration_minutes), 0) as m FROM learning_logs WHERE user_id = ?`, [userId]),
+    dbGet<{ c: number }>(`SELECT COUNT(*) as c FROM goals WHERE user_id = ? AND status = 'completed'`, [userId]),
+    dbAll<{ code: string }>(`SELECT code FROM achievements WHERE user_id = ?`, [userId]),
+  ]);
 
   const stats: UserMilestoneStats = {
-    coursesCompleted,
-    certificatesEarned,
-    skillsCount,
-    eceSkillsCount,
-    projectsCount,
-    prototypesOrPublishedProjects,
-    hackathonsSubmitted,
-    hackathonsWonOrFinalist,
-    workshopsCompleted,
-    workshopTotalAttendance,
-    contactsCount,
-    mentorshipConnections,
-    careerApplications,
-    dailyReviewsCount,
-    learningMinutes,
-    completedGoals,
+    coursesCompleted: Number(coursesCompletedRow?.c || 0),
+    certificatesEarned: Number(certificatesRow?.c || 0),
+    skillsCount: Number(skillsCountRow?.c || 0),
+    eceSkillsCount: Number(eceSkillsRow?.c || 0),
+    projectsCount: Number(projectsCountRow?.c || 0),
+    prototypesOrPublishedProjects: Number(protoRow?.c || 0),
+    hackathonsSubmitted: Number(hackSubRow?.c || 0),
+    hackathonsWonOrFinalist: Number(hackFinRow?.c || 0),
+    workshopsCompleted: Number(wsDoneRow?.c || 0),
+    workshopTotalAttendance: Number(wsAttRow?.s || 0),
+    contactsCount: Number(contactsRow?.c || 0),
+    mentorshipConnections: Number(mentorRow?.c || 0),
+    careerApplications: Number(careerRow?.c || 0),
+    dailyReviewsCount: Number(reviewsRow?.c || 0),
+    learningMinutes: Number(minutesRow?.m || 0),
+    completedGoals: Number(goalsRow?.c || 0),
   };
 
-  const existingCodes = new Set(
-    (db.prepare(`SELECT code FROM achievements WHERE user_id = ?`).all(userId) as { code: string }[]).map((r) => r.code)
-  );
-
-  const insertAch = db.prepare(`
-    INSERT INTO achievements (id, user_id, code, title, description, category, criteria_met, is_public)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 1)
-  `);
-
-  const insertNotif = db.prepare(`
-    INSERT INTO notifications (id, user_id, title, message, type, link)
-    VALUES (?, ?, ?, ?, 'achievement', '/analytics')
-  `);
+  const existingCodes = new Set(existingRows.map((r) => r.code));
 
   for (const rule of ACHIEVEMENT_RULES) {
     if (existingCodes.has(rule.code)) continue;
     const criteria = rule.check(stats);
     if (criteria) {
-      insertAch.run(generateId(), userId, rule.code, rule.title, rule.description, rule.category, criteria);
-      insertNotif.run(
-        generateId(),
-        userId,
-        `Milestone Unlocked: ${rule.title}`,
-        `${rule.description} (${criteria})`,
+      await dbRun(
+        `INSERT INTO achievements (id, user_id, code, title, description, category, criteria_met, is_public)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT (user_id, code) DO NOTHING`,
+        [generateId(), userId, rule.code, rule.title, rule.description, rule.category, criteria]
+      );
+      await dbRun(
+        `INSERT INTO notifications (id, user_id, title, message, type, link)
+         VALUES (?, ?, ?, ?, 'achievement', '/analytics')`,
+        [generateId(), userId, `Milestone Unlocked: ${rule.title}`, `${rule.description} (${criteria})`]
       );
     }
   }

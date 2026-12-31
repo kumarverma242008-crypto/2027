@@ -1,4 +1,4 @@
-import { getDb } from '../db/database.js';
+import { dbAll, dbGet } from '../db/database.js';
 
 export type MentorMode =
   | 'ai_learning'
@@ -65,65 +65,27 @@ export interface RetrievedMentorContext {
   previousDecisionsAndConversations: { title: string; mode: string; summary: string }[];
 }
 
-export function buildMentorContext(userId: string): RetrievedMentorContext {
-  const db = getDb();
-  const user = db.prepare('SELECT full_name FROM users WHERE id = ?').get(userId) as
-    | { full_name: string }
-    | undefined;
-  const profile = db.prepare('SELECT * FROM profiles WHERE user_id = ?').get(userId) as any;
-
-  const goals = db
-    .prepare('SELECT title, category, timeframe, progress, status FROM goals WHERE user_id = ? ORDER BY updated_at DESC LIMIT 15')
-    .all(userId) as any[];
-
-  const skills = db
-    .prepare(
-      'SELECT name, domain, module, level, current_proficiency, gap_notes FROM skills WHERE user_id = ? ORDER BY current_proficiency ASC LIMIT 30'
-    )
-    .all(userId) as any[];
+export async function buildMentorContext(userId: string): Promise<RetrievedMentorContext> {
+  const [user, profile, goals, skills, courses, projects, hackathons, workshops, achievements, recentLogs, recentReviews, previousConvos] =
+    await Promise.all([
+      dbGet<{ full_name: string }>('SELECT full_name FROM users WHERE id = ?', [userId]),
+      dbGet<any>('SELECT * FROM profiles WHERE user_id = ?', [userId]),
+      dbAll<any>('SELECT title, category, timeframe, progress, status FROM goals WHERE user_id = ? ORDER BY updated_at DESC LIMIT 15', [userId]),
+      dbAll<any>('SELECT name, domain, module, level, current_proficiency, gap_notes FROM skills WHERE user_id = ? ORDER BY current_proficiency ASC LIMIT 30', [userId]),
+      dbAll<any>('SELECT title, category, provider, completion_pct, status FROM courses WHERE user_id = ? ORDER BY updated_at DESC LIMIT 15', [userId]),
+      dbAll<any>('SELECT title, stage, progress_pct, ai_integration, ece_integration FROM projects WHERE user_id = ? ORDER BY updated_at DESC LIMIT 10', [userId]),
+      dbAll<any>('SELECT name, status, theme FROM hackathons WHERE user_id = ? ORDER BY updated_at DESC LIMIT 8', [userId]),
+      dbAll<any>('SELECT title, status, attendance_count FROM workshops WHERE user_id = ? ORDER BY updated_at DESC LIMIT 8', [userId]),
+      dbAll<any>('SELECT title, criteria_met FROM achievements WHERE user_id = ? ORDER BY unlocked_at DESC LIMIT 10', [userId]),
+      dbAll<any>('SELECT topic, domain, duration_minutes, logged_at FROM learning_logs WHERE user_id = ? ORDER BY logged_at DESC LIMIT 10', [userId]),
+      dbAll<any>('SELECT review_date, learned_today, problems_faced FROM daily_reviews WHERE user_id = ? ORDER BY review_date DESC LIMIT 5', [userId]),
+      dbAll<any>("SELECT title, mode, summary FROM mentor_conversations WHERE user_id = ? AND summary != '' ORDER BY updated_at DESC LIMIT 5", [userId]),
+    ]);
 
   const weaknessesAndGaps = skills
     .filter((s) => (s.gap_notes && s.gap_notes.trim()) || s.current_proficiency < 40)
     .slice(0, 10)
     .map((s) => `${s.name} (${s.current_proficiency}%): ${s.gap_notes || 'Needs foundational practice'}`);
-
-  const courses = db
-    .prepare('SELECT title, category, provider, completion_pct, status FROM courses WHERE user_id = ? ORDER BY updated_at DESC LIMIT 15')
-    .all(userId) as any[];
-
-  const projects = db
-    .prepare(
-      'SELECT title, stage, progress_pct, ai_integration, ece_integration FROM projects WHERE user_id = ? ORDER BY updated_at DESC LIMIT 10'
-    )
-    .all(userId) as any[];
-
-  const hackathons = db
-    .prepare('SELECT name, status, theme FROM hackathons WHERE user_id = ? ORDER BY updated_at DESC LIMIT 8')
-    .all(userId) as any[];
-
-  const workshops = db
-    .prepare('SELECT title, status, attendance_count FROM workshops WHERE user_id = ? ORDER BY updated_at DESC LIMIT 8')
-    .all(userId) as any[];
-
-  const achievements = db
-    .prepare('SELECT title, criteria_met FROM achievements WHERE user_id = ? ORDER BY unlocked_at DESC LIMIT 10')
-    .all(userId) as any[];
-
-  const recentLogs = db
-    .prepare('SELECT topic, domain, duration_minutes, logged_at FROM learning_logs WHERE user_id = ? ORDER BY logged_at DESC LIMIT 10')
-    .all(userId) as any[];
-
-  const recentReviews = db
-    .prepare(
-      'SELECT review_date, learned_today, problems_faced FROM daily_reviews WHERE user_id = ? ORDER BY review_date DESC LIMIT 5'
-    )
-    .all(userId) as any[];
-
-  const previousConvos = db
-    .prepare(
-      "SELECT title, mode, summary FROM mentor_conversations WHERE user_id = ? AND summary != '' ORDER BY updated_at DESC LIMIT 5"
-    )
-    .all(userId) as any[];
 
   return {
     userName: user?.full_name || 'Engineer',
@@ -189,14 +151,14 @@ export async function generateMentorReply(params: {
   userMessage: string;
   history: { role: 'user' | 'assistant'; content: string }[];
 }): Promise<{ reply: string; providerUsed: string; context: RetrievedMentorContext }> {
-  const context = buildMentorContext(params.userId);
+  const context = await buildMentorContext(params.userId);
   const modeMeta = MENTOR_MODES[params.mode] || MENTOR_MODES.ai_learning;
 
   const systemPrompt = [
     `You are NEXUS AI MENTOR, the personal engineering and growth mentor inside NEXUS 2027.`,
     `Personality: Professional, friendly, technically knowledgeable across AI and Electronics & Communication Engineering (ECE), encouraging yet realistic, beginner-friendly when teaching, honest about limitations, and focused on practical implementation.`,
     `Active Mentor Mode: ${modeMeta.label} — ${modeMeta.focusPrompt}`,
-    `CRITICAL HONESTY RULE: You ONLY know what is present in the RETRIEVED USER CONTEXT below and the current conversation history. Do NOT invent or claim to remember anything that is not explicitly stored in the retrieved context. If a section is empty (e.g., no projects or no courses saved yet), acknowledge that honestly and guide the user to record it.`,
+    `CRITICAL HONESTY RULE: You ONLY know what is present in the RETRIEVED USER CONTEXT below and the current conversation history. Do NOT invent or claim to remember anything that is not explicitly stored in the retrieved context.`,
     ``,
     `RETRIEVED USER CONTEXT (from persistent database):`,
     JSON.stringify(context, null, 2),
@@ -213,10 +175,7 @@ export async function generateMentorReply(params: {
           role: m.role === 'assistant' ? 'model' : 'user',
           parts: [{ text: m.content }],
         })),
-        {
-          role: 'user',
-          parts: [{ text: params.userMessage }],
-        },
+        { role: 'user', parts: [{ text: params.userMessage }] },
       ];
 
       const response = await fetch(url, {
@@ -225,10 +184,7 @@ export async function generateMentorReply(params: {
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents,
-          generationConfig: {
-            temperature: 0.6,
-            maxOutputTokens: 1400,
-          },
+          generationConfig: { temperature: 0.6, maxOutputTokens: 1400 },
         }),
       });
 
@@ -236,11 +192,7 @@ export async function generateMentorReply(params: {
         const data = (await response.json()) as any;
         const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
         if (text && typeof text === 'string') {
-          return {
-            reply: text.trim(),
-            providerUsed: `gemini:${model}`,
-            context,
-          };
+          return { reply: text.trim(), providerUsed: `gemini:${model}`, context };
         }
       }
     } catch (err) {
@@ -248,13 +200,8 @@ export async function generateMentorReply(params: {
     }
   }
 
-  // Honest, context-grounded deterministic mentoring engine when GEMINI_API_KEY is not configured
   const reply = buildGroundedLocalMentorReply(params.mode, params.userMessage, context);
-  return {
-    reply,
-    providerUsed: 'local_context_engine',
-    context,
-  };
+  return { reply, providerUsed: 'local_context_engine', context };
 }
 
 function buildGroundedLocalMentorReply(
@@ -268,21 +215,22 @@ function buildGroundedLocalMentorReply(
   const lines: string[] = [];
   lines.push(`**[${modeInfo.label} · Context-Grounded Mode]**`);
   lines.push(
-    `_Note: Running on the local context-grounded engine (configure \`GEMINI_API_KEY\` on the server for live generative LLM responses). Everything below reflects only what is currently saved in your NEXUS 2027 database._\n`
+    `_Note: Running on the local context-grounded engine (configure GEMINI_API_KEY on the server for live generative LLM responses). Everything below reflects only what is currently saved in your NEXUS 2027 database._\n`
   );
 
   lines.push(`Hi ${ctx.userName}, here is what I retrieved from your workspace to address your prompt:\n`);
 
-  // Context snapshot summary
   const summaryBullets: string[] = [];
   if (ctx.profile.dailyFocus) summaryBullets.push(`- **Current Daily Focus:** ${ctx.profile.dailyFocus}`);
   if (ctx.courses.length > 0) {
     const active = ctx.courses.filter((c) => c.status !== 'completed');
     summaryBullets.push(
-      `- **Courses Tracked:** ${ctx.courses.length} total (${active.length} active: ${active
-        .slice(0, 3)
-        .map((c) => `${c.title} [${c.completionPct}%]`)
-        .join(', ') || 'all completed'})`
+      `- **Courses Tracked:** ${ctx.courses.length} total (${active.length} active: ${
+        active
+          .slice(0, 3)
+          .map((c) => `${c.title} [${c.completionPct}%]`)
+          .join(', ') || 'all completed'
+      })`
     );
   } else {
     summaryBullets.push(`- **Courses Tracked:** None recorded yet in AI Learning Academy.`);
@@ -308,39 +256,48 @@ function buildGroundedLocalMentorReply(
 
   if (ctx.goals.length > 0) {
     summaryBullets.push(
-      `- **Active Goals:** ${ctx.goals
-        .filter((g) => g.status === 'active')
-        .slice(0, 3)
-        .map((g) => `${g.title} (${g.progress}%)`)
-        .join(', ') || 'No active goals'}`
+      `- **Active Goals:** ${
+        ctx.goals
+          .filter((g) => g.status === 'active')
+          .slice(0, 3)
+          .map((g) => `${g.title} (${g.progress}%)`)
+          .join(', ') || 'No active goals'
+      }`
     );
   }
 
   lines.push(summaryBullets.join('\n'));
   lines.push('');
 
-  // Mode-specific practical guidance
   if (mode === 'ai_learning' || lower.includes('rag') || lower.includes('llm') || lower.includes('learn')) {
     lines.push(`### Practical AI Learning Guidance`);
     if (ctx.courses.length === 0) {
       lines.push(
-        `1. Start in **AI Learning Academy** by logging any courses you have already taken or are currently studying, so we don't repeat basics.\n2. Pair every concept (e.g., Transformers → Embeddings → Vector Search → RAG → Tool-Calling Agents) with one small Python script.\n3. Log 30–60 minute focused sessions in Learning Logs with a confidence rating (1–5) so revision reminders stay accurate.`
+        `1. Start in **AI Learning Academy** by logging any courses you have already taken or are currently studying.\n2. Pair every concept (Transformers -> Embeddings -> Vector Search -> RAG -> Tool-Calling Agents) with one small Python script.\n3. Log 30–60 minute focused sessions in Learning Logs with a confidence rating (1–5).`
       );
     } else {
       lines.push(
-        `1. Focus first on advancing your active courses (${ctx.courses
-          .filter((c) => c.status !== 'completed')
-          .slice(0, 2)
-          .map((c) => c.title)
-          .join(', ') || 'your next module'}) by marking concrete lessons and recording practical exercises.\n2. Write concise implementation notes after each lesson—teaching a concept in your own words is also direct preparation for your student AI workshops.`
+        `1. Focus first on advancing your active courses (${
+          ctx.courses
+            .filter((c) => c.status !== 'completed')
+            .slice(0, 2)
+            .map((c) => c.title)
+            .join(', ') || 'your next module'
+        }) by marking concrete lessons and recording practical exercises.\n2. Write concise implementation notes after each lesson—teaching a concept in your own words is direct preparation for your student AI workshops.`
       );
     }
-  } else if (mode === 'ece_technical' || lower.includes('vlsi') || lower.includes('esp32') || lower.includes('pcb') || lower.includes('verilog')) {
+  } else if (
+    mode === 'ece_technical' ||
+    lower.includes('vlsi') ||
+    lower.includes('esp32') ||
+    lower.includes('pcb') ||
+    lower.includes('verilog')
+  ) {
     lines.push(`### AI + ECE Integration Guidance`);
     const eceSkills = ctx.skills.filter((s) => s.domain === 'ece');
     if (eceSkills.length === 0) {
       lines.push(
-        `1. Open **AI + ECE Integration Lab** and add skills you already know (e.g., Digital Electronics, Embedded C, KiCad, Verilog) with your honest current proficiency so your roadmap reflects reality.\n2. Pick one bridge track first—**TinyML on ESP32/microcontrollers** or **RTL/Verilog verification fundamentals**—and pair it with a small hardware or simulation mini-project in Wokwi, LTspice, or a Verilog simulator.`
+        `1. Open **AI + ECE Integration Lab** and add skills you already know (Digital Electronics, Embedded C, KiCad, Verilog) with your honest current proficiency.\n2. Pick one bridge track first—**TinyML on ESP32** or **RTL/Verilog verification**—and pair it with a small mini-project in Wokwi, LTspice, or a Verilog simulator.`
       );
     } else {
       lines.push(
@@ -356,9 +313,15 @@ function buildGroundedLocalMentorReply(
   } else if (mode === 'project_dev' || lower.includes('project') || lower.includes('hackathon') || lower.includes('workshop')) {
     lines.push(`### Project, Hackathon & Workshop Execution`);
     lines.push(
-      `1. Define a crystal-clear **Problem Statement** before choosing tools—especially for hackathons, judges evaluate real-world utility and working prototypes over buzzwords.\n2. Break your active work into verifiable milestones in **Innovation & Project Lab** (Idea → Research → Planning → Development → Testing → Prototype).\n3. Keep architecture notes, challenges faced, and test results updated so your public portfolio and interview stories stay accurate.`
+      `1. Define a crystal-clear **Problem Statement** before choosing tools—judges evaluate real-world utility and working prototypes over buzzwords.\n2. Break your active work into verifiable milestones in **Innovation & Project Lab**.\n3. Tell me what you're working on right now and I can update your project progress or schedule your next tasks automatically.`
     );
-  } else if (mode === 'career_industry' || lower.includes('intern') || lower.includes('resume') || lower.includes('linkedin') || lower.includes('interview')) {
+  } else if (
+    mode === 'career_industry' ||
+    lower.includes('intern') ||
+    lower.includes('resume') ||
+    lower.includes('linkedin') ||
+    lower.includes('interview')
+  ) {
     lines.push(`### Career, Internship & Networking Strategy`);
     lines.push(
       `1. Tailor your resume version per domain (AI Engineering vs Embedded AI vs VLSI/Hardware) and track every application in **Career & Internship Tracker**.\n2. In **Networking**, focus on genuine curiosity—reference a specific engineering problem, article, or project when reaching out to founders, engineers, or faculty.\n3. Use your real shipped prototypes and workshop leadership as concrete proof of initiative during interviews.`
@@ -366,10 +329,11 @@ function buildGroundedLocalMentorReply(
   } else {
     lines.push(`### Accountability & Review Next Steps`);
     lines.push(
-      `1. Look at your last recorded daily reviews (${ctx.recentReviews.length} logged recently) and identify one recurring bottleneck.\n2. Keep goals flexible around college exams, permissions, and hackathon calendars—consistency beats unrealistic numerical targets.\n3. Before ending today, log 5 minutes in **Daily Review** capturing what you learned, practised, and tomorrow's top 2 priorities.`
+      `1. Look at your last recorded daily reviews (${ctx.recentReviews.length} logged recently) and identify one recurring bottleneck.\n2. Keep goals flexible around college exams, permissions, and hackathon calendars.\n3. Before ending today, log 5 minutes in **Daily Review** capturing what you learned, practised, and tomorrow's top 2 priorities.`
     );
   }
 
+  lines.push(`\n_What are you working on right now or planning next? Tell me and I'll update your workspace or help you plan it._`);
   return lines.join('\n');
 }
 
@@ -378,16 +342,16 @@ export async function generateLinkedInDraft(params: {
   contactId: string;
   purpose: string;
 }): Promise<{ draft: string; providerUsed: string }> {
-  const db = getDb();
-  const contact = db
-    .prepare('SELECT * FROM contacts WHERE id = ? AND user_id = ?')
-    .get(params.contactId, params.userId) as any;
+  const contact = await dbGet<any>('SELECT * FROM contacts WHERE id = ? AND user_id = ?', [
+    params.contactId,
+    params.userId,
+  ]);
 
   if (!contact) {
     throw new Error('Contact not found');
   }
 
-  const ctx = buildMentorContext(params.userId);
+  const ctx = await buildMentorContext(params.userId);
   const topProject = ctx.projects[0];
   const projectLine = topProject
     ? `I am currently building "${topProject.title}" (${topProject.stage} stage) combining ${topProject.aiIntegration || 'AI'} and ${topProject.eceIntegration || 'Electronics Engineering'}.`
@@ -420,7 +384,7 @@ export async function generateLinkedInDraft(params: {
         if (text) return { draft: text.trim(), providerUsed: `gemini:${model}` };
       }
     } catch {
-      // Fall back cleanly
+      // fallback
     }
   }
 
@@ -452,7 +416,7 @@ export async function generateReviewAnalysis(params: {
   metricsSummary: Record<string, unknown>;
   userReflection: string;
 }): Promise<{ analysis: string; providerUsed: string }> {
-  const ctx = buildMentorContext(params.userId);
+  const ctx = await buildMentorContext(params.userId);
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
 
   if (geminiKey) {
@@ -480,7 +444,7 @@ export async function generateReviewAnalysis(params: {
         if (text) return { analysis: text.trim(), providerUsed: `gemini:${model}` };
       }
     } catch {
-      // Fallback
+      // fallback
     }
   }
 

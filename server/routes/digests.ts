@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { getDb } from '../db/database.js';
+import { dbAll, dbGet } from '../db/database.js';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 import {
   buildMorningDigest,
@@ -11,39 +11,51 @@ import {
 const router = Router();
 router.use(requireAuth);
 
-router.get('/preview', async (req: AuthenticatedRequest, res) => {
-  const type = (req.query.type === 'evening' ? 'evening' : 'morning') as DigestType;
-  const db = getDb();
-  const profile = db.prepare('SELECT digest_timezone, notification_email FROM profiles WHERE user_id = ?').get(req.user!.id) as any;
-  const tz = profile?.digest_timezone || 'Asia/Kolkata';
+router.get('/preview', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const type = (req.query.type === 'evening' ? 'evening' : 'morning') as DigestType;
+    const profile = await dbGet<any>(
+      'SELECT digest_timezone, notification_email FROM profiles WHERE user_id = ?',
+      [req.user!.id]
+    );
+    const tz = profile?.digest_timezone || 'Asia/Kolkata';
 
-  const digest =
-    type === 'morning'
-      ? await buildMorningDigest(req.user!.id, tz)
-      : await buildEveningDigest(req.user!.id, tz);
+    const digest =
+      type === 'morning'
+        ? await buildMorningDigest(req.user!.id, tz)
+        : await buildEveningDigest(req.user!.id, tz);
 
-  res.json({
-    digest,
-    recipientEmail: profile?.notification_email || req.user!.email || '',
-    resendConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
-  });
+    res.json({
+      digest,
+      recipientEmail: profile?.notification_email || req.user!.email || '',
+      resendConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.post('/send-test', async (req: AuthenticatedRequest, res) => {
-  const type = (req.body?.type === 'evening' ? 'evening' : 'morning') as DigestType;
-  const result = await dispatchDigestForUser(req.user!.id, type, { force: true });
-  res.json(result);
+router.post('/send-test', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const type = (req.body?.type === 'evening' ? 'evening' : 'morning') as DigestType;
+    const result = await dispatchDigestForUser(req.user!.id, type, { force: true });
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.get('/logs', (req: AuthenticatedRequest, res) => {
-  const db = getDb();
-  const logs = db
-    .prepare(
+router.get('/logs', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const logs = await dbAll(
       `SELECT id, digest_type, recipient_email, subject, status, provider, error_message, sent_for_date, created_at
-       FROM email_digest_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 20`
-    )
-    .all(req.user!.id);
-  res.json({ logs });
+       FROM email_digest_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 20`,
+      [req.user!.id]
+    );
+    res.json({ logs });
+  } catch (err) {
+    next(err);
+  }
 });
 
 export default router;

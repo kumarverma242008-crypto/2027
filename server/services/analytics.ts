@@ -1,4 +1,4 @@
-import { getDb } from '../db/database.js';
+import { dbAll } from '../db/database.js';
 
 export interface DomainProgressItem {
   key: string;
@@ -35,27 +35,23 @@ function computeStreak(dates: string[]): number {
   return streak;
 }
 
-export function computeUserAnalytics(userId: string) {
-  const db = getDb();
+export async function computeUserAnalytics(userId: string) {
+  const [courses, skills, logs, goals, tasks, projects, hackathons, workshops, contacts, careerApps, dailyReviews, achievements] =
+    await Promise.all([
+      dbAll<any>('SELECT * FROM courses WHERE user_id = ?', [userId]),
+      dbAll<any>('SELECT * FROM skills WHERE user_id = ?', [userId]),
+      dbAll<any>('SELECT * FROM learning_logs WHERE user_id = ? ORDER BY logged_at DESC', [userId]),
+      dbAll<any>('SELECT * FROM goals WHERE user_id = ?', [userId]),
+      dbAll<any>('SELECT * FROM tasks WHERE user_id = ?', [userId]),
+      dbAll<any>('SELECT * FROM projects WHERE user_id = ?', [userId]),
+      dbAll<any>('SELECT * FROM hackathons WHERE user_id = ?', [userId]),
+      dbAll<any>('SELECT * FROM workshops WHERE user_id = ?', [userId]),
+      dbAll<any>('SELECT * FROM contacts WHERE user_id = ?', [userId]),
+      dbAll<any>('SELECT * FROM career_applications WHERE user_id = ?', [userId]),
+      dbAll<any>('SELECT * FROM daily_reviews WHERE user_id = ? ORDER BY review_date DESC', [userId]),
+      dbAll<any>('SELECT * FROM achievements WHERE user_id = ? ORDER BY unlocked_at DESC', [userId]),
+    ]);
 
-  const courses = db.prepare('SELECT * FROM courses WHERE user_id = ?').all(userId) as any[];
-  const skills = db.prepare('SELECT * FROM skills WHERE user_id = ?').all(userId) as any[];
-  const logs = db.prepare('SELECT * FROM learning_logs WHERE user_id = ? ORDER BY logged_at DESC').all(userId) as any[];
-  const goals = db.prepare('SELECT * FROM goals WHERE user_id = ?').all(userId) as any[];
-  const tasks = db.prepare('SELECT * FROM tasks WHERE user_id = ?').all(userId) as any[];
-  const projects = db.prepare('SELECT * FROM projects WHERE user_id = ?').all(userId) as any[];
-  const hackathons = db.prepare('SELECT * FROM hackathons WHERE user_id = ?').all(userId) as any[];
-  const workshops = db.prepare('SELECT * FROM workshops WHERE user_id = ?').all(userId) as any[];
-  const contacts = db.prepare('SELECT * FROM contacts WHERE user_id = ?').all(userId) as any[];
-  const careerApps = db.prepare('SELECT * FROM career_applications WHERE user_id = ?').all(userId) as any[];
-  const dailyReviews = db
-    .prepare('SELECT * FROM daily_reviews WHERE user_id = ? ORDER BY review_date DESC')
-    .all(userId) as any[];
-  const achievements = db
-    .prepare('SELECT * FROM achievements WHERE user_id = ? ORDER BY unlocked_at DESC')
-    .all(userId) as any[];
-
-  // Streak from learning_logs + daily_reviews + completed tasks
   const activityDates: string[] = [
     ...logs.map((l) => l.logged_at),
     ...dailyReviews.map((r) => r.review_date),
@@ -63,7 +59,6 @@ export function computeUserAnalytics(userId: string) {
   ];
   const learningStreak = computeStreak(activityDates);
 
-  // Weekly productivity (last 7 days)
   const now = new Date();
   const sevenDaysAgoStr = new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10);
   const weekLogs = logs.filter((l) => l.logged_at >= sevenDaysAgoStr);
@@ -80,7 +75,6 @@ export function computeUserAnalytics(userId: string) {
     (t) => t.scheduled_for_today === 1 || (t.due_date && t.due_date.slice(0, 10) === todayStr)
   );
 
-  // 9 Domain Scores (strictly derived from real saved user data)
   const aiCourses = courses.filter((c) => c.category !== 'ece');
   const aiSkills = skills.filter((s) => s.domain === 'ai');
   const aiKnowledgeScore =
@@ -103,7 +97,9 @@ export function computeUserAnalytics(userId: string) {
       ? 0
       : clamp(eceSkills.reduce((a, s) => a + Number(s.current_proficiency || 0), 0) / eceSkills.length);
 
-  const codingSkills = skills.filter((s) => s.domain === 'coding' || s.name.toLowerCase().includes('coding') || s.name.toLowerCase().includes('problem'));
+  const codingSkills = skills.filter(
+    (s) => s.domain === 'coding' || s.name.toLowerCase().includes('coding') || s.name.toLowerCase().includes('problem')
+  );
   const codingProjects = projects.filter((p) => {
     const tags = safeJsonArray(p.tags_json);
     return tags.includes('Software') || tags.includes('AI');
@@ -191,82 +187,31 @@ export function computeUserAnalytics(userId: string) {
       : clamp(commSkills.reduce((a, s) => a + Number(s.current_proficiency || 0), 0) / commSkills.length);
 
   const domains: DomainProgressItem[] = [
-    {
-      key: 'ai_knowledge',
-      label: 'AI Knowledge',
-      score: aiKnowledgeScore,
-      detail: `${aiCourses.length} courses · ${aiSkills.length} AI skills`,
-    },
-    {
-      key: 'ece_skills',
-      label: 'ECE Technical Skills',
-      score: eceScore,
-      detail: `${eceSkills.length} ECE modules/skills`,
-    },
-    {
-      key: 'coding',
-      label: 'Coding & Problem Solving',
-      score: codingScore,
-      detail: `${codingSkills.length} coding skills`,
-    },
-    {
-      key: 'projects',
-      label: 'Projects & Innovation',
-      score: projectsScore,
-      detail: `${projects.length} projects tracked`,
-    },
-    {
-      key: 'hackathons',
-      label: 'Hackathons',
-      score: hackathonsScore,
-      detail: `${hackathons.length} competitions`,
-    },
-    {
-      key: 'workshops',
-      label: 'Workshops & Leadership',
-      score: workshopsScore,
-      detail: `${completedWorkshops.length}/${workshops.length} workshops completed`,
-    },
-    {
-      key: 'networking',
-      label: 'Professional Networking',
-      score: networkingScore,
-      detail: `${contacts.length} contacts · ${mentorshipContacts} mentors/collabs`,
-    },
-    {
-      key: 'career',
-      label: 'Career Development',
-      score: careerScore,
-      detail: `${careerApps.length} opportunities · ${appliedCount} applied`,
-    },
-    {
-      key: 'communication',
-      label: 'Communication Skills',
-      score: commScore,
-      detail: `${commSkills.length} communication areas`,
-    },
+    { key: 'ai_knowledge', label: 'AI Knowledge', score: aiKnowledgeScore, detail: `${aiCourses.length} courses · ${aiSkills.length} AI skills` },
+    { key: 'ece_skills', label: 'ECE Technical Skills', score: eceScore, detail: `${eceSkills.length} ECE modules/skills` },
+    { key: 'coding', label: 'Coding & Problem Solving', score: codingScore, detail: `${codingSkills.length} coding skills` },
+    { key: 'projects', label: 'Projects & Innovation', score: projectsScore, detail: `${projects.length} projects tracked` },
+    { key: 'hackathons', label: 'Hackathons', score: hackathonsScore, detail: `${hackathons.length} competitions` },
+    { key: 'workshops', label: 'Workshops & Leadership', score: workshopsScore, detail: `${completedWorkshops.length}/${workshops.length} workshops completed` },
+    { key: 'networking', label: 'Professional Networking', score: networkingScore, detail: `${contacts.length} contacts · ${mentorshipContacts} mentors/collabs` },
+    { key: 'career', label: 'Career Development', score: careerScore, detail: `${careerApps.length} opportunities · ${appliedCount} applied` },
+    { key: 'communication', label: 'Communication Skills', score: commScore, detail: `${commSkills.length} communication areas` },
   ];
 
-  // Overall 2027 progress: weighted average across active goals + domain progress
   const activeDomainAvg = domains.reduce((a, d) => a + d.score, 0) / domains.length;
   const goalsAvg =
     goals.length > 0 ? goals.reduce((a, g) => a + Number(g.progress || 0), 0) / goals.length : null;
   const overallProgress =
     goalsAvg !== null ? clamp(activeDomainAvg * 0.65 + goalsAvg * 0.35) : clamp(activeDomainAvg);
 
-  // Weekly productivity score (based on actual logged study, tasks completed, and reviews)
   const weeklyProductivity =
     weekLogs.length === 0 && weekTasksDone === 0 && weekReviews === 0
       ? 0
       : clamp(Math.min(100, weekMinutes / 10 + weekTasksDone * 10 + weekReviews * 10));
 
-  // Monthly activity chart (last 6 months including current)
-  const monthlySeries = buildMonthlySeries(logs, tasks, dailyReviews, projects, workshops, contacts, careerApps);
-
-  // Weekly consistency (last 7 days)
+  const monthlySeries = buildMonthlySeries(logs, tasks, dailyReviews, contacts, careerApps);
   const weeklySeries = buildWeeklySeries(logs, tasks, dailyReviews);
 
-  // Month-over-month comparison
   const currentMonthKey = todayStr.slice(0, 7);
   const prevMonthDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
   const prevMonthKey = prevMonthDate.toISOString().slice(0, 7);
@@ -297,38 +242,16 @@ export function computeUserAnalytics(userId: string) {
     0
   );
 
-  // Upcoming events (hackathons with upcoming deadline, workshops with proposed/confirmed date, interviews)
   const upcomingEvents = [
     ...hackathons
       .filter((h) => h.registration_deadline && h.registration_deadline >= todayStr)
-      .map((h) => ({
-        id: h.id,
-        type: 'Hackathon',
-        title: h.name,
-        date: h.registration_deadline,
-        meta: h.organizer || h.status,
-        link: '/hackathons',
-      })),
+      .map((h) => ({ id: h.id, type: 'Hackathon', title: h.name, date: h.registration_deadline, meta: h.organizer || h.status, link: '/hackathons' })),
     ...workshops
       .filter((w) => (w.confirmed_date || w.proposed_date) && (w.confirmed_date || w.proposed_date) >= todayStr && w.status !== 'cancelled')
-      .map((w) => ({
-        id: w.id,
-        type: 'Workshop',
-        title: w.title,
-        date: w.confirmed_date || w.proposed_date,
-        meta: w.organization || w.status,
-        link: '/workshops',
-      })),
+      .map((w) => ({ id: w.id, type: 'Workshop', title: w.title, date: w.confirmed_date || w.proposed_date, meta: w.organization || w.status, link: '/workshops' })),
     ...careerApps
       .filter((c) => c.interview_date && c.interview_date >= todayStr)
-      .map((c) => ({
-        id: c.id,
-        type: 'Interview',
-        title: `${c.job_title} @ ${c.company}`,
-        date: c.interview_date,
-        meta: c.status,
-        link: '/career',
-      })),
+      .map((c) => ({ id: c.id, type: 'Interview', title: `${c.job_title} @ ${c.company}`, date: c.interview_date, meta: c.status, link: '/career' })),
   ]
     .sort((a, b) => a.date.localeCompare(b.date))
     .slice(0, 6);
@@ -348,8 +271,12 @@ export function computeUserAnalytics(userId: string) {
       total: totalTasks,
       completed: completedTasks,
       todayTotal: todayTasks.length,
-      todayCompleted: todayTasks.filter((t) => t.completed).length,
-      todayTasks,
+      todayCompleted: todayTasks.filter((t) => t.completed === 1).length,
+      todayTasks: todayTasks.map((t) => ({
+        ...t,
+        completed: Boolean(t.completed),
+        scheduled_for_today: Boolean(t.scheduled_for_today),
+      })),
     },
     projectsSummary: {
       total: projects.length,
@@ -361,7 +288,7 @@ export function computeUserAnalytics(userId: string) {
       total: courses.length,
       inProgress: courses.filter((c) => c.status === 'in_progress').length,
       completed: courses.filter((c) => c.status === 'completed' || c.completion_pct >= 100).length,
-      certificates: courses.filter((c) => c.certificate_earned).length,
+      certificates: courses.filter((c) => c.certificate_earned === 1).length,
       activeCourses: courses.filter((c) => c.status === 'in_progress').slice(0, 4),
     },
     careerSummary: {
@@ -395,10 +322,7 @@ export function computeUserAnalytics(userId: string) {
     monthComparison: {
       currentMonth: currentMonthKey,
       previousMonth: prevMonthKey,
-      learningHours: {
-        current: Number((curMonthMinutes / 60).toFixed(1)),
-        previous: Number((prevMonthMinutes / 60).toFixed(1)),
-      },
+      learningHours: { current: Number((curMonthMinutes / 60).toFixed(1)), previous: Number((prevMonthMinutes / 60).toFixed(1)) },
       tasksCompleted: { current: curMonthTasks, previous: prevMonthTasks },
       dailyReviews: { current: curMonthReviews, previous: prevMonthReviews },
     },
@@ -421,15 +345,7 @@ function buildWeeklySeries(logs: any[], tasks: any[], reviews: any[]) {
   return days;
 }
 
-function buildMonthlySeries(
-  logs: any[],
-  tasks: any[],
-  reviews: any[],
-  projects: any[],
-  workshops: any[],
-  contacts: any[],
-  careerApps: any[]
-) {
+function buildMonthlySeries(logs: any[], tasks: any[], reviews: any[], contacts: any[], careerApps: any[]) {
   const months: {
     month: string;
     label: string;
@@ -446,13 +362,11 @@ function buildMonthlySeries(
     const key = d.toISOString().slice(0, 7);
     const label = d.toLocaleDateString('en-US', { month: 'short', year: '2-digit', timeZone: 'UTC' });
 
-    const mins = logs
-      .filter((l) => l.logged_at.startsWith(key))
-      .reduce((a, l) => a + (Number(l.duration_minutes) || 0), 0);
+    const mins = logs.filter((l) => l.logged_at.startsWith(key)).reduce((a, l) => a + (Number(l.duration_minutes) || 0), 0);
     const tasksDone = tasks.filter((t) => t.completed && t.completed_at && t.completed_at.startsWith(key)).length;
     const revs = reviews.filter((r) => r.review_date.startsWith(key)).length;
-    const cons = contacts.filter((c) => c.created_at && c.created_at.startsWith(key)).length;
-    const apps = careerApps.filter((a) => (a.application_date || a.created_at || '').startsWith(key)).length;
+    const cons = contacts.filter((c) => c.created_at && String(c.created_at).startsWith(key)).length;
+    const apps = careerApps.filter((a) => String(a.application_date || a.created_at || '').startsWith(key)).length;
 
     months.push({
       month: key,

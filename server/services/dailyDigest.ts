@@ -1,4 +1,4 @@
-import { getDb } from '../db/database.js';
+import { dbAll, dbGet, dbRun } from '../db/database.js';
 import { generateId } from '../utils/crypto.js';
 import { computeUserAnalytics } from './analytics.js';
 import { buildMentorContext } from './aiMentor.js';
@@ -59,54 +59,42 @@ function escapeHtml(text: string): string {
 }
 
 export async function buildMorningDigest(userId: string, timeZone = 'Asia/Kolkata') {
-  const db = getDb();
   const { localDate, yesterdayDate } = getZonedClock(timeZone);
-  const user = db.prepare('SELECT full_name, username FROM users WHERE id = ?').get(userId) as any;
-  const profile = db.prepare('SELECT * FROM profiles WHERE user_id = ?').get(userId) as any;
-  const analytics = computeUserAnalytics(userId);
-  const ctx = buildMentorContext(userId);
-
-  const yesterdayTasksDone = db
-    .prepare(
-      `SELECT title, category FROM tasks WHERE user_id = ? AND completed = 1 AND substr(completed_at, 1, 10) = ?`
-    )
-    .all(userId, yesterdayDate) as { title: string; category: string }[];
-
-  const yesterdayLogs = db
-    .prepare(`SELECT topic, domain, duration_minutes FROM learning_logs WHERE user_id = ? AND logged_at = ?`)
-    .all(userId, yesterdayDate) as { topic: string; domain: string; duration_minutes: number }[];
-
-  const yesterdayReview = db
-    .prepare(`SELECT * FROM daily_reviews WHERE user_id = ? AND review_date = ?`)
-    .get(userId, yesterdayDate) as any;
+  const [user, profile, analytics, ctx, yesterdayTasksDone, yesterdayLogs, yesterdayReview, todayTasks, activeGoals, dueFollowUps] =
+    await Promise.all([
+      dbGet<any>('SELECT full_name, username FROM users WHERE id = ?', [userId]),
+      dbGet<any>('SELECT * FROM profiles WHERE user_id = ?', [userId]),
+      computeUserAnalytics(userId),
+      buildMentorContext(userId),
+      dbAll<{ title: string; category: string }>(
+        `SELECT title, category FROM tasks WHERE user_id = ? AND completed = 1 AND SUBSTR(CAST(completed_at AS TEXT), 1, 10) = ?`,
+        [userId, yesterdayDate]
+      ),
+      dbAll<{ topic: string; domain: string; duration_minutes: number }>(
+        `SELECT topic, domain, duration_minutes FROM learning_logs WHERE user_id = ? AND logged_at = ?`,
+        [userId, yesterdayDate]
+      ),
+      dbGet<any>(`SELECT * FROM daily_reviews WHERE user_id = ? AND review_date = ?`, [userId, yesterdayDate]),
+      dbAll<any>(
+        `SELECT title, category, priority, estimated_minutes FROM tasks
+         WHERE user_id = ? AND completed = 0 AND (scheduled_for_today = 1 OR (due_date IS NOT NULL AND due_date <= ?))
+         ORDER BY CASE priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END LIMIT 12`,
+        [userId, localDate]
+      ),
+      dbAll<any>(`SELECT title, category, progress FROM goals WHERE user_id = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 5`, [userId]),
+      dbAll<any>(
+        `SELECT name, company, follow_up_date FROM contacts WHERE user_id = ? AND follow_up_date IS NOT NULL AND follow_up_date != '' AND follow_up_date <= ?`,
+        [userId, localDate]
+      ),
+    ]);
 
   const carriedPriorities = safeJsonArray<string>(yesterdayReview?.tomorrow_priorities_json);
-
-  const todayTasks = db
-    .prepare(
-      `SELECT title, category, priority, estimated_minutes FROM tasks
-       WHERE user_id = ? AND completed = 0 AND (scheduled_for_today = 1 OR (due_date IS NOT NULL AND due_date <= ?))
-       ORDER BY CASE priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END LIMIT 12`
-    )
-    .all(userId, localDate) as any[];
-
-  const activeGoals = db
-    .prepare(`SELECT title, category, progress FROM goals WHERE user_id = ? AND status = 'active' ORDER BY updated_at DESC LIMIT 5`)
-    .all(userId) as any[];
-
-  const dueFollowUps = db
-    .prepare(
-      `SELECT name, company, follow_up_date FROM contacts WHERE user_id = ? AND follow_up_date IS NOT NULL AND follow_up_date != '' AND follow_up_date <= ?`
-    )
-    .all(userId, localDate) as any[];
-
   const topGap = ctx.weaknessesAndGaps[0] || '';
-  const morningThought =
-    profile?.daily_focus
-      ? `Anchor your day around your primary focus: "${profile.daily_focus}".`
-      : topGap
-      ? `Consider dedicating 45 minutes today to closing your flagged skill gap: ${topGap}.`
-      : `Pick one concrete AI or ECE micro-deliverable today and finish a 45-minute focused study or build block before checking distractions.`;
+  const morningThought = profile?.daily_focus
+    ? `Anchor your day around your primary focus: "${profile.daily_focus}".`
+    : topGap
+    ? `Consider dedicating 45 minutes today to closing your flagged skill gap: ${topGap}.`
+    : `Pick one concrete AI or ECE micro-deliverable today and finish a 45-minute focused study or build block before checking distractions.`;
 
   const name = user?.full_name || user?.username || 'Engineer';
   const subject = `NEXUS 2027 Morning Brief (${localDate}) — Previous Progress & Today's Plan`;
@@ -190,50 +178,34 @@ export async function buildMorningDigest(userId: string, timeZone = 'Asia/Kolkat
     subject,
     text: textLines.join('\n'),
     html,
-    summary: {
-      previousDoneCount: prevDoneItems.length,
-      todayPlanCount: todayPlanItems.length,
-      morningThought,
-    },
+    summary: { previousDoneCount: prevDoneItems.length, todayPlanCount: todayPlanItems.length, morningThought },
   };
 }
 
 export async function buildEveningDigest(userId: string, timeZone = 'Asia/Kolkata') {
-  const db = getDb();
   const { localDate } = getZonedClock(timeZone);
-  const user = db.prepare('SELECT full_name, username FROM users WHERE id = ?').get(userId) as any;
-  const analytics = computeUserAnalytics(userId);
-  const ctx = buildMentorContext(userId);
-
-  const completedToday = db
-    .prepare(
-      `SELECT title, category, estimated_minutes FROM tasks WHERE user_id = ? AND completed = 1 AND substr(completed_at, 1, 10) = ?`
-    )
-    .all(userId, localDate) as any[];
-
-  const pendingToday = db
-    .prepare(
-      `SELECT title, category, priority FROM tasks WHERE user_id = ? AND completed = 0 AND (scheduled_for_today = 1 OR (due_date IS NOT NULL AND due_date <= ?))`
-    )
-    .all(userId, localDate) as any[];
-
-  const logsToday = db
-    .prepare(`SELECT topic, domain, duration_minutes, confidence_rating FROM learning_logs WHERE user_id = ? AND logged_at = ?`)
-    .all(userId, localDate) as any[];
-
-  const projectsTouched = db
-    .prepare(`SELECT title, stage, progress_pct FROM projects WHERE user_id = ? AND substr(updated_at, 1, 10) = ?`)
-    .all(userId, localDate) as any[];
-
-  const todayReview = db
-    .prepare(`SELECT * FROM daily_reviews WHERE user_id = ? AND review_date = ?`)
-    .get(userId, localDate) as any;
+  const [user, analytics, ctx, completedToday, pendingToday, logsToday, projectsTouched, todayReview] = await Promise.all([
+    dbGet<any>('SELECT full_name, username FROM users WHERE id = ?', [userId]),
+    computeUserAnalytics(userId),
+    buildMentorContext(userId),
+    dbAll<any>(
+      `SELECT title, category, estimated_minutes FROM tasks WHERE user_id = ? AND completed = 1 AND SUBSTR(CAST(completed_at AS TEXT), 1, 10) = ?`,
+      [userId, localDate]
+    ),
+    dbAll<any>(
+      `SELECT title, category, priority FROM tasks WHERE user_id = ? AND completed = 0 AND (scheduled_for_today = 1 OR (due_date IS NOT NULL AND due_date <= ?))`,
+      [userId, localDate]
+    ),
+    dbAll<any>(`SELECT topic, domain, duration_minutes, confidence_rating FROM learning_logs WHERE user_id = ? AND logged_at = ?`, [userId, localDate]),
+    dbAll<any>(`SELECT title, stage, progress_pct FROM projects WHERE user_id = ? AND SUBSTR(CAST(updated_at AS TEXT), 1, 10) = ?`, [userId, localDate]),
+    dbGet<any>(`SELECT * FROM daily_reviews WHERE user_id = ? AND review_date = ?`, [userId, localDate]),
+  ]);
 
   const studyMinutesToday = logsToday.reduce((a, l) => a + (Number(l.duration_minutes) || 0), 0);
   const totalTodayTasks = completedToday.length + pendingToday.length;
   const completionRate = totalTodayTasks > 0 ? Math.round((completedToday.length / totalTodayTasks) * 100) : 0;
 
-  let analysisBullets = await generateEveningAnalysis({
+  const analysisBullets = await generateEveningAnalysis({
     userName: user?.full_name || user?.username || 'Engineer',
     localDate,
     completedCount: completedToday.length,
@@ -255,7 +227,6 @@ export async function buildEveningDigest(userId: string, timeZone = 'Asia/Kolkat
     ...logsToday.map((l) => `Logged ${l.duration_minutes}m: ${l.topic} (${l.domain.toUpperCase()}, confidence ${l.confidence_rating}/5)`),
     ...projectsTouched.map((p) => `Project updated: ${p.title} (${p.stage} · ${p.progress_pct}%)`),
   ];
-
   const pendingList = pendingToday.map((t) => `Pending (${t.priority}): ${t.title} [${t.category}]`);
 
   const textLines = [
@@ -280,10 +251,7 @@ export async function buildEveningDigest(userId: string, timeZone = 'Asia/Kolkat
     sections: [
       {
         heading: "Today's Completed Work & Sessions",
-        items:
-          completedList.length > 0
-            ? completedList
-            : ['No completed tasks or study logs were recorded today.'],
+        items: completedList.length > 0 ? completedList : ['No completed tasks or study logs were recorded today.'],
       },
       {
         heading: 'Remaining / Carry-Over Items',
@@ -302,13 +270,7 @@ export async function buildEveningDigest(userId: string, timeZone = 'Asia/Kolkat
     subject,
     text: textLines.join('\n'),
     html,
-    summary: {
-      completedCount: completedToday.length,
-      pendingCount: pendingToday.length,
-      studyMinutesToday,
-      completionRate,
-      analysisBullets,
-    },
+    summary: { completedCount: completedToday.length, pendingCount: pendingToday.length, studyMinutesToday, completionRate, analysisBullets },
   };
 }
 
@@ -333,7 +295,7 @@ async function generateEveningAnalysis(input: {
       const prompt = [
         `Provide a crisp 4-bullet evening daily work analysis for ${input.userName} on ${input.localDate} based ONLY on these real metrics:`,
         JSON.stringify(input),
-        `Return 4 short plain-text bullet lines (no markdown symbols). Cover: 1) Wins today, 2) Time/focus balance, 3) Bottlenecks or unlogged review reminder, 4) Top recommendation for tomorrow morning.`,
+        `Return 4 short plain-text bullet lines (no markdown symbols).`,
       ].join('\n');
 
       const res = await fetch(url, {
@@ -356,7 +318,7 @@ async function generateEveningAnalysis(input: {
         }
       }
     } catch {
-      // fallback cleanly
+      // fallback
     }
   }
 
@@ -366,9 +328,7 @@ async function generateEveningAnalysis(input: {
       ? `Productivity score: Completed ${input.completedCount} task(s) (${input.completionRate}% of today's list) and logged ${input.studyMinutesToday} minutes of deliberate study.`
       : `Low recorded activity today: 0 completed tasks and 0 logged study minutes. Even logging a quick 20-minute review keeps momentum alive.`
   );
-  if (input.topicsToday.length > 0) {
-    bullets.push(`Topics covered today: ${input.topicsToday.join('; ')}.`);
-  }
+  if (input.topicsToday.length > 0) bullets.push(`Topics covered today: ${input.topicsToday.join('; ')}.`);
   if (input.problemsFaced) {
     bullets.push(`Logged blocker: ${input.problemsFaced}`);
   } else if (!input.learnedToday) {
@@ -452,13 +412,7 @@ export async function sendEmailViaResend(params: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        from,
-        to: [params.to],
-        subject: params.subject,
-        html: params.html,
-        text: params.text,
-      }),
+      body: JSON.stringify({ from, to: [params.to], subject: params.subject, html: params.html, text: params.text }),
     });
 
     if (!res.ok) {
@@ -476,9 +430,8 @@ export async function dispatchDigestForUser(
   type: DigestType,
   options: { force?: boolean; executionId?: string } = {}
 ) {
-  const db = getDb();
-  const profile = db.prepare('SELECT * FROM profiles WHERE user_id = ?').get(userId) as any;
-  const user = db.prepare('SELECT email FROM users WHERE id = ?').get(userId) as { email: string | null } | undefined;
+  const profile = await dbGet<any>('SELECT * FROM profiles WHERE user_id = ?', [userId]);
+  const user = await dbGet<{ email: string | null }>('SELECT email FROM users WHERE id = ?', [userId]);
 
   const recipient = (profile?.notification_email || user?.email || '').trim();
   const timeZone = profile?.digest_timezone || 'Asia/Kolkata';
@@ -510,10 +463,11 @@ export async function dispatchDigestForUser(
     if (sendResult.ok) {
       status = 'sent';
       const col = type === 'morning' ? 'last_morning_sent_date' : 'last_evening_sent_date';
-      db.prepare(`UPDATE profiles SET ${col} = ?, updated_at = datetime('now') WHERE user_id = ?`).run(
+      await dbRun(`UPDATE profiles SET ${col} = ?, updated_at = ? WHERE user_id = ?`, [
         digest.localDate,
-        userId
-      );
+        new Date().toISOString(),
+        userId,
+      ]);
     } else {
       status = sendResult.provider === 'not_configured' ? 'preview_only' : 'failed';
       errorMessage = sendResult.error || '';
@@ -523,37 +477,37 @@ export async function dispatchDigestForUser(
   }
 
   const logId = generateId();
-  db.prepare(
+  await dbRun(
     `INSERT INTO email_digest_logs (
       id, user_id, digest_type, recipient_email, subject, body_html, body_text,
       status, provider, error_message, execution_id, sent_for_date
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    logId,
-    userId,
-    type,
-    recipient,
-    digest.subject,
-    digest.html,
-    digest.text,
-    status,
-    provider,
-    errorMessage,
-    options.executionId || '',
-    digest.localDate
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      logId,
+      userId,
+      type,
+      recipient,
+      digest.subject,
+      digest.html,
+      digest.text,
+      status,
+      provider,
+      errorMessage,
+      options.executionId || '',
+      digest.localDate,
+    ]
   );
 
   return { skipped: false, status, provider, errorMessage, recipient, digest, logId };
 }
 
 export async function runScheduledDigests(executionId = ''): Promise<{ processed: number; sent: number }> {
-  const db = getDb();
-  const profiles = db.prepare(`SELECT * FROM profiles`).all() as any[];
+  const profiles = await dbAll<any>(`SELECT * FROM profiles`);
   let processed = 0;
   let sent = 0;
 
   for (const p of profiles) {
-    const user = db.prepare('SELECT email FROM users WHERE id = ?').get(p.user_id) as { email: string | null } | undefined;
+    const user = await dbGet<{ email: string | null }>('SELECT email FROM users WHERE id = ?', [p.user_id]);
     const recipient = (p.notification_email || user?.email || '').trim();
     if (!recipient) continue;
 
@@ -571,14 +525,10 @@ export async function runScheduledDigests(executionId = ''): Promise<{ processed
 
     if (p.evening_digest_enabled === 1 && localHour === eveningHour && p.last_evening_sent_date !== localDate) {
       processed++;
-      const res = await dispatchEmailAndTrack(p.user_id, executionId);
+      const res = await dispatchDigestForUser(p.user_id, 'evening', { executionId });
       if (res.status === 'sent') sent++;
     }
   }
 
   return { processed, sent };
-}
-
-async function dispatchEmailAndTrack(userId: string, executionId: string) {
-  return dispatchDigestForUser(userId, 'evening', { executionId });
 }

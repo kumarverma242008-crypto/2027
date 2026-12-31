@@ -1,6 +1,6 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Bot, X, Send, Sparkles, CheckCircle2, ArrowUpRight } from 'lucide-react';
+import { Bot, X, Send, Sparkles, CheckCircle2, ArrowUpRight, Loader2 } from 'lucide-react';
 import { api } from '../../lib/api';
 import type { AgentAction } from '../../types/nexus';
 import { inputClass, btnPrimary } from '../ui/Primitives';
@@ -23,7 +23,29 @@ export function QuickAgentDrawer({
   const [messages, setMessages] = useState<DrawerMsg[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    if (!historyLoaded) {
+      setLoadingHistory(true);
+      api
+        .get<{ messages: DrawerMsg[] }>('/api/agent/history')
+        .then((res) => {
+          setMessages(res.messages || []);
+          setHistoryLoaded(true);
+        })
+        .catch(() => {})
+        .finally(() => {
+          setLoadingHistory(false);
+          setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+        });
+    } else {
+      setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+    }
+  }, [open, historyLoaded]);
 
   if (!open) return null;
 
@@ -34,6 +56,7 @@ export function QuickAgentDrawer({
     setInput('');
     setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: 'user', content: text }]);
     setSending(true);
+    setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 40);
     try {
       const res = await api.post<{ reply: string; actions: AgentAction[] }>('/api/agent/chat', {
         message: text,
@@ -66,7 +89,7 @@ export function QuickAgentDrawer({
             </div>
             <div>
               <div className="text-sm font-bold text-slate-900 dark:text-white">NEXUS AI Agent</div>
-              <div className="text-[11px] text-slate-500">Creates projects, schedules tasks &amp; organizes info</div>
+              <div className="text-[11px] text-slate-500">Continuous assistant · live updates &amp; scheduling</div>
             </div>
           </div>
           <button
@@ -80,15 +103,20 @@ export function QuickAgentDrawer({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
-          {messages.length === 0 ? (
+          {loadingHistory ? (
+            <div className="h-full flex items-center justify-center text-xs text-slate-500 gap-2">
+              <Loader2 className="w-4 h-4 animate-spin text-cyan-500" /> Loading your continuous conversation...
+            </div>
+          ) : messages.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center px-3">
               <Sparkles className="w-7 h-7 text-cyan-500 mb-3" />
-              <h3 className="text-sm font-semibold">Tell me what to build, organize, or schedule</h3>
+              <h3 className="text-sm font-semibold">Tell me what you&apos;re working on, or what to schedule</h3>
               <p className="text-xs text-slate-500 mt-1">
-                Every action saves directly to your database—never to public viewers unless you publish it.
+                Updates save automatically to your private workspace and resume whenever you come back.
               </p>
               <div className="mt-4 space-y-2 w-full">
                 {[
+                  'I am currently working on learning Transformers and attention math for 45 minutes',
                   'Create a new project called Edge TinyML Acoustic Monitor using ESP32',
                   'Schedule my daily tasks: study Verilog 45m, build RAG API, update daily review',
                   'What is on my schedule and projects right now?',
@@ -152,7 +180,7 @@ export function QuickAgentDrawer({
           <input
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Command AI Agent (create, schedule, ask)..."
+            placeholder="Tell me what you're doing or ask a question..."
             className={inputClass}
           />
           <button type="submit" disabled={sending || !input.trim()} className={btnPrimary}>

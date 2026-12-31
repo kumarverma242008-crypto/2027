@@ -1,8 +1,52 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import pg from 'pg';
 
-let dbInstance: DatabaseSync | null = null;
+const { Pool } = pg;
+
+export class DatabaseConfigError extends Error {
+  status = 503;
+  constructor(message: string) {
+    super(message);
+    this.name = 'DatabaseConfigError';
+  }
+}
+
+export interface DbClient {
+  all<T = any>(sql: string, params?: any[]): Promise<T[]>;
+  get<T = any>(sql: string, params?: any[]): Promise<T | undefined>;
+  run(sql: string, params?: any[]): Promise<{ changes: number }>;
+}
+
+let sqliteInstance: DatabaseSync | null = null;
+let pgPool: pg.Pool | null = null;
+let initPromise: Promise<void> | null = null;
+
+export function getPostgresUrl(): string {
+  return (
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    process.env.POSTGRES_PRISMA_URL ||
+    ''
+  ).trim();
+}
+
+export function isDatabaseConfigured(): boolean {
+  if (getPostgresUrl()) return true;
+  if (process.env.VERCEL && process.env.ALLOW_VERCEL_EPHEMERAL_SQLITE !== 'true') {
+    return false;
+  }
+  return true;
+}
+
+export function getDatabaseMode(): 'postgres' | 'sqlite' | 'unconfigured' {
+  if (getPostgresUrl()) return 'postgres';
+  if (process.env.VERCEL && process.env.ALLOW_VERCEL_EPHEMERAL_SQLITE !== 'true') {
+    return 'unconfigured';
+  }
+  return 'sqlite';
+}
 
 export function getDbPath(): string {
   if (process.env.SQLITE_PATH) {
@@ -16,51 +60,190 @@ export function getDbPath(): string {
   return path.resolve(process.cwd(), 'data', 'nexus2027.db');
 }
 
-export function getDb(): DatabaseSync {
-  if (dbInstance) return dbInstance;
-
+function getSqlite(): DatabaseSync {
+  if (sqliteInstance) return sqliteInstance;
   const dbPath = getDbPath();
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA busy_timeout = 5000;');
-
-  runMigrations(db);
-  dbInstance = db;
+  sqliteInstance = db;
   return db;
 }
 
-export function closeDb(): void {
-  if (dbInstance) {
-    dbInstance.close();
-    dbInstance = null;
+function getPgPool(): pg.Pool {
+  if (pgPool) return pgPool;
+  const connStr = getPostgresUrl();
+  const isLocal = connStr.includes('localhost') || connStr.includes('127.0.0.1');
+  pgPool = new Pool({
+    connectionString: connStr,
+    max: 5,
+    idleTimeoutMillis: 15000,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+  });
+  return pgPool;
+}
+
+/**
+ * Converts SQLite-style `?` positional parameters and `datetime('now')` / `date('now')`
+ * expressions into PostgreSQL `$1, $2, ...` placeholders cleanly without touching string literals.
+ */
+function translateSqlForPostgres(sql: string): string {
+  let out = '';
+  let idx = 1;
+  let inSingle = false;
+
+  // Replace datetime('now') and date('now') first when unquoted
+  const normalized = sql
+    .replace(/\bdatetime\s*\(\s*'now'\s*\)/gi, 'CURRENT_TIMESTAMP')
+    .replace(/\bdate\s*\(\s*'now'\s*\)/gi, 'CURRENT_DATE');
+
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    if (ch === "'") {
+      inSingle = !inSingle;
+      out += ch;
+    } else if (ch === '?' && !inSingle) {
+      out += `$${idx++}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+export async function ensureDbReady(): Promise<void> {
+  const mode = getDatabaseMode();
+  if (mode === 'unconfigured') {
+    throw new DatabaseConfigError(
+      'Database not configured for Vercel: please connect a PostgreSQL database (Neon or Supabase) and set DATABASE_URL in Vercel Environment Variables.'
+    );
+  }
+
+  if (!initPromise) {
+    initPromise = (async () => {
+      if (mode === 'postgres') {
+        await runPostgresMigrations(getPgPool());
+      } else {
+        runSqliteMigrations(getSqlite());
+      }
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  await initPromise;
+}
+
+export async function closeDb(): Promise<void> {
+  initPromise = null;
+  if (sqliteInstance) {
+    sqliteInstance.close();
+    sqliteInstance = null;
+  }
+  if (pgPool) {
+    await pgPool.end();
+    pgPool = null;
   }
 }
 
-function runMigrations(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
+export async function dbAll<T = any>(sql: string, params: any[] = []): Promise<T[]> {
+  await ensureDbReady();
+  if (getDatabaseMode() === 'postgres') {
+    const res = await getPgPool().query(translateSqlForPostgres(sql), params);
+    return res.rows as T[];
+  }
+  return getSqlite().prepare(sql).all(...params) as T[];
+}
+
+export async function dbGet<T = any>(sql: string, params: any[] = []): Promise<T | undefined> {
+  await ensureDbReady();
+  if (getDatabaseMode() === 'postgres') {
+    const res = await getPgPool().query(translateSqlForPostgres(sql), params);
+    return res.rows[0] as T | undefined;
+  }
+  return getSqlite().prepare(sql).get(...params) as T | undefined;
+}
+
+export async function dbRun(sql: string, params: any[] = []): Promise<{ changes: number }> {
+  await ensureDbReady();
+  if (getDatabaseMode() === 'postgres') {
+    const res = await getPgPool().query(translateSqlForPostgres(sql), params);
+    return { changes: res.rowCount ?? 0 };
+  }
+  const r = getSqlite().prepare(sql).run(...params);
+  return { changes: Number(r.changes ?? 0) };
+}
+
+export async function dbTransaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+  await ensureDbReady();
+  if (getDatabaseMode() === 'postgres') {
+    const client = await getPgPool().connect();
+    try {
+      await client.query('BEGIN');
+      const tx: DbClient = {
+        all: async (sql, params = []) => (await client.query(translateSqlForPostgres(sql), params)).rows,
+        get: async (sql, params = []) => (await client.query(translateSqlForPostgres(sql), params)).rows[0],
+        run: async (sql, params = []) => {
+          const r = await client.query(translateSqlForPostgres(sql), params);
+          return { changes: r.rowCount ?? 0 };
+        },
+      };
+      const result = await fn(tx);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const db = getSqlite();
+  db.exec('BEGIN TRANSACTION;');
+  try {
+    const tx: DbClient = {
+      all: async (sql, params = []) => db.prepare(sql).all(...params) as any[],
+      get: async (sql, params = []) => db.prepare(sql).get(...params) as any,
+      run: async (sql, params = []) => {
+        const r = db.prepare(sql).run(...params);
+        return { changes: Number(r.changes ?? 0) };
+      },
+    };
+    const result = await fn(tx);
+    db.exec('COMMIT;');
+    return result;
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+}
+
+function getSharedSchemaStatements(isPg: boolean): string[] {
+  const tsDefault = isPg ? 'CURRENT_TIMESTAMP' : "(datetime('now'))";
+  const dateDefault = isPg ? 'CURRENT_DATE' : "(date('now'))";
+
+  return [
+    `CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       username TEXT UNIQUE,
       email TEXT UNIQUE,
       password_hash TEXT NOT NULL,
       full_name TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS password_reset_tokens (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       token_hash TEXT NOT NULL,
       expires_at TEXT NOT NULL,
       used_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS profiles (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS profiles (
       id TEXT PRIMARY KEY,
       user_id TEXT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       slug TEXT UNIQUE NOT NULL,
@@ -93,11 +276,10 @@ function runMigrations(db: DatabaseSync): void {
       evening_digest_time TEXT NOT NULL DEFAULT '20:00',
       last_morning_sent_date TEXT,
       last_evening_sent_date TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS goals (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS goals (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
@@ -109,11 +291,10 @@ function runMigrations(db: DatabaseSync): void {
       status TEXT NOT NULL DEFAULT 'active',
       is_flexible INTEGER NOT NULL DEFAULT 1,
       milestones_json TEXT NOT NULL DEFAULT '[]',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS projects (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS projects (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
@@ -136,11 +317,10 @@ function runMigrations(db: DatabaseSync): void {
       results TEXT NOT NULL DEFAULT '',
       recognition TEXT NOT NULL DEFAULT '',
       is_public INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS project_milestones (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS project_milestones (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -150,10 +330,9 @@ function runMigrations(db: DatabaseSync): void {
       completed INTEGER NOT NULL DEFAULT 0,
       completed_at TEXT,
       sort_order INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS tasks (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS tasks (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL,
@@ -167,11 +346,10 @@ function runMigrations(db: DatabaseSync): void {
       completed INTEGER NOT NULL DEFAULT 0,
       completed_at TEXT,
       estimated_minutes INTEGER NOT NULL DEFAULT 30,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS skills (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS skills (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       domain TEXT NOT NULL,
@@ -192,11 +370,10 @@ function runMigrations(db: DatabaseSync): void {
       self_evaluation TEXT NOT NULL DEFAULT '',
       feedback_notes TEXT NOT NULL DEFAULT '',
       is_public INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS courses (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS courses (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       category TEXT NOT NULL,
@@ -214,11 +391,10 @@ function runMigrations(db: DatabaseSync): void {
       exercises_notes TEXT NOT NULL DEFAULT '',
       revision_reminder_date TEXT,
       is_public INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS learning_logs (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS learning_logs (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       skill_id TEXT REFERENCES skills(id) ON DELETE SET NULL,
@@ -228,11 +404,10 @@ function runMigrations(db: DatabaseSync): void {
       duration_minutes INTEGER NOT NULL DEFAULT 30,
       notes TEXT NOT NULL DEFAULT '',
       confidence_rating INTEGER NOT NULL DEFAULT 3,
-      logged_at TEXT NOT NULL DEFAULT (date('now')),
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS tech_radar_items (
+      logged_at TEXT NOT NULL DEFAULT ${dateDefault},
+      created_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS tech_radar_items (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
@@ -244,11 +419,10 @@ function runMigrations(db: DatabaseSync): void {
       published_date TEXT,
       is_update INTEGER NOT NULL DEFAULT 0,
       notes TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS hackathons (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS hackathons (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
@@ -272,11 +446,10 @@ function runMigrations(db: DatabaseSync): void {
       certificate_url TEXT NOT NULL DEFAULT '',
       feedback TEXT NOT NULL DEFAULT '',
       is_public INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS workshops (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS workshops (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
@@ -299,11 +472,10 @@ function runMigrations(db: DatabaseSync): void {
       photos_json TEXT NOT NULL DEFAULT '[]',
       certificates_notes TEXT NOT NULL DEFAULT '',
       is_public INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS contacts (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS contacts (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
@@ -322,11 +494,10 @@ function runMigrations(db: DatabaseSync): void {
       collaboration_opportunity TEXT NOT NULL DEFAULT '',
       personal_notes TEXT NOT NULL DEFAULT '',
       is_public_collaboration INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS career_applications (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS career_applications (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       company TEXT NOT NULL,
@@ -343,21 +514,19 @@ function runMigrations(db: DatabaseSync): void {
       interview_feedback TEXT NOT NULL DEFAULT '',
       follow_up_date TEXT,
       notes TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS mentor_conversations (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS mentor_conversations (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
       mode TEXT NOT NULL DEFAULT 'ai_learning',
       summary TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS mentor_messages (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS mentor_messages (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       conversation_id TEXT NOT NULL REFERENCES mentor_conversations(id) ON DELETE CASCADE,
@@ -366,10 +535,9 @@ function runMigrations(db: DatabaseSync): void {
       context_snapshot_json TEXT NOT NULL DEFAULT '{}',
       actions_json TEXT NOT NULL DEFAULT '[]',
       provider_used TEXT NOT NULL DEFAULT 'context_engine',
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS daily_reviews (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS daily_reviews (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       review_date TEXT NOT NULL,
@@ -381,12 +549,11 @@ function runMigrations(db: DatabaseSync): void {
       observations TEXT NOT NULL DEFAULT '',
       tomorrow_priorities_json TEXT NOT NULL DEFAULT '[]',
       mood_rating INTEGER NOT NULL DEFAULT 4,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault},
       UNIQUE (user_id, review_date)
-    );
-
-    CREATE TABLE IF NOT EXISTS weekly_reviews (
+    )`,
+    `CREATE TABLE IF NOT EXISTS weekly_reviews (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       week_start TEXT NOT NULL,
@@ -400,12 +567,11 @@ function runMigrations(db: DatabaseSync): void {
       challenges TEXT NOT NULL DEFAULT '',
       next_week_priorities_json TEXT NOT NULL DEFAULT '[]',
       ai_analysis TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault},
       UNIQUE (user_id, week_start)
-    );
-
-    CREATE TABLE IF NOT EXISTS monthly_reviews (
+    )`,
+    `CREATE TABLE IF NOT EXISTS monthly_reviews (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       month_key TEXT NOT NULL,
@@ -420,25 +586,23 @@ function runMigrations(db: DatabaseSync): void {
       areas_to_improve TEXT NOT NULL DEFAULT '',
       next_month_objectives_json TEXT NOT NULL DEFAULT '[]',
       ai_analysis TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault},
       UNIQUE (user_id, month_key)
-    );
-
-    CREATE TABLE IF NOT EXISTS achievements (
+    )`,
+    `CREATE TABLE IF NOT EXISTS achievements (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       code TEXT NOT NULL,
       title TEXT NOT NULL,
       description TEXT NOT NULL,
       category TEXT NOT NULL,
-      unlocked_at TEXT NOT NULL DEFAULT (datetime('now')),
+      unlocked_at TEXT NOT NULL DEFAULT ${tsDefault},
       criteria_met TEXT NOT NULL DEFAULT '',
       is_public INTEGER NOT NULL DEFAULT 1,
       UNIQUE (user_id, code)
-    );
-
-    CREATE TABLE IF NOT EXISTS notifications (
+    )`,
+    `CREATE TABLE IF NOT EXISTS notifications (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
@@ -446,10 +610,9 @@ function runMigrations(db: DatabaseSync): void {
       type TEXT NOT NULL DEFAULT 'info',
       link TEXT NOT NULL DEFAULT '/',
       is_read INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS email_digest_logs (
+      created_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS email_digest_logs (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       digest_type TEXT NOT NULL,
@@ -462,24 +625,56 @@ function runMigrations(db: DatabaseSync): void {
       error_message TEXT NOT NULL DEFAULT '',
       execution_id TEXT NOT NULL DEFAULT '',
       sent_for_date TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
+      created_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_goals_user ON goals(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_skills_user_domain ON skills(user_id, domain)`,
+    `CREATE INDEX IF NOT EXISTS idx_courses_user ON courses(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_logs_user_date ON learning_logs(user_id, logged_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_hackathons_user ON hackathons(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_workshops_user ON workshops(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_career_user ON career_applications(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_mentor_convos_user ON mentor_conversations(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_mentor_msgs_convo ON mentor_messages(conversation_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_digest_logs_user ON email_digest_logs(user_id, sent_for_date)`,
+  ];
+}
 
-    CREATE INDEX IF NOT EXISTS idx_goals_user ON goals(user_id);
-    CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id);
-    CREATE INDEX IF NOT EXISTS idx_skills_user_domain ON skills(user_id, domain);
-    CREATE INDEX IF NOT EXISTS idx_courses_user ON courses(user_id);
-    CREATE INDEX IF NOT EXISTS idx_logs_user_date ON learning_logs(user_id, logged_at);
-    CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id);
-    CREATE INDEX IF NOT EXISTS idx_hackathons_user ON hackathons(user_id);
-    CREATE INDEX IF NOT EXISTS idx_workshops_user ON workshops(user_id);
-    CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_id);
-    CREATE INDEX IF NOT EXISTS idx_career_user ON career_applications(user_id);
-    CREATE INDEX IF NOT EXISTS idx_mentor_convos_user ON mentor_conversations(user_id);
-    CREATE INDEX IF NOT EXISTS idx_mentor_msgs_convo ON mentor_messages(conversation_id);
-    CREATE INDEX IF NOT EXISTS idx_digest_logs_user ON email_digest_logs(user_id, sent_for_date);
-  `);
+async function runPostgresMigrations(pool: pg.Pool): Promise<void> {
+  const client = await pool.connect();
+  try {
+    for (const stmt of getSharedSchemaStatements(true)) {
+      await client.query(stmt);
+    }
+    // Ensure columns exist if an older PG table pre-existed
+    const alterStmts = [
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT UNIQUE`,
+      `ALTER TABLE users ALTER COLUMN email DROP NOT NULL`,
+      `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS notification_email TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS digest_timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'`,
+      `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS morning_digest_enabled INTEGER NOT NULL DEFAULT 1`,
+      `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS morning_digest_time TEXT NOT NULL DEFAULT '08:00'`,
+      `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS evening_digest_enabled INTEGER NOT NULL DEFAULT 1`,
+      `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS evening_digest_time TEXT NOT NULL DEFAULT '20:00'`,
+      `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS last_morning_sent_date TEXT`,
+      `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS last_evening_sent_date TEXT`,
+      `ALTER TABLE mentor_messages ADD COLUMN IF NOT EXISTS actions_json TEXT NOT NULL DEFAULT '[]'`,
+    ];
+    for (const s of alterStmts) {
+      await client.query(s);
+    }
+  } finally {
+    client.release();
+  }
+}
 
+function runSqliteMigrations(db: DatabaseSync): void {
+  for (const stmt of getSharedSchemaStatements(false)) {
+    db.exec(stmt + ';');
+  }
   ensureColumn(db, 'users', 'username', 'TEXT');
   migrateUsersNullableEmail(db);
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username);');
