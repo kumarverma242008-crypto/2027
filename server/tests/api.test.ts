@@ -1,0 +1,237 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+
+const testDbPath = path.resolve(process.cwd(), 'data', 'test-nexus2027.db');
+if (fs.existsSync(testDbPath)) fs.unlinkSync(testDbPath);
+process.env.SQLITE_PATH = testDbPath;
+process.env.NODE_ENV = 'test';
+
+import { createApp } from '../index.js';
+import { closeDb } from '../db/database.js';
+
+async function runTests() {
+  const app = createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  let cookieJar = '';
+
+  async function req(method: string, urlPath: string, body?: unknown) {
+    const res = await fetch(`${baseUrl}${urlPath}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(cookieJar ? { Cookie: cookieJar } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const setCookie = res.headers.get('set-cookie');
+    if (setCookie) {
+      cookieJar = setCookie.split(';')[0];
+    }
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = text;
+    }
+    return { status: res.status, data: json };
+  }
+
+  try {
+    // 1. Health
+    const health = await req('GET', '/api/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.data.platform, 'NEXUS 2027');
+
+    // 2. Unauthenticated rejection
+    const unauth = await req('GET', '/api/dashboard/overview');
+    assert.equal(unauth.status, 401);
+
+    // 3. Register
+    const reg = await req('POST', '/api/auth/register', {
+      fullName: 'Dileep Kumar',
+      email: 'dileep@example.com',
+      password: 'StrongPassword123!',
+      college: 'Engineering College',
+      branch: 'ECE',
+    });
+    assert.equal(reg.status, 201);
+    assert.equal(reg.data.profileSlug, 'dileep-kumar');
+
+    // 4. Verify fresh dashboard starts with ZERO fake progress/courses/projects
+    const freshDash = await req('GET', '/api/dashboard/overview');
+    assert.equal(freshDash.status, 200);
+    assert.equal(freshDash.data.analytics.overallProgress, 0);
+    assert.equal(freshDash.data.analytics.coursesSummary.total, 0);
+    assert.equal(freshDash.data.analytics.projectsSummary.total, 0);
+
+    // 5. Logout and re-login
+    await req('POST', '/api/auth/logout');
+    cookieJar = '';
+    const afterLogout = await req('GET', '/api/auth/me');
+    assert.equal(afterLogout.status, 401);
+
+    const login = await req('POST', '/api/auth/login', {
+      email: 'dileep@example.com',
+      password: 'StrongPassword123!',
+    });
+    assert.equal(login.status, 200);
+
+    // 6. Course + Learning Log + Achievement unlock
+    const courseRes = await req('POST', '/api/learning/courses', {
+      category: 'generative_ai',
+      title: 'Building RAG Systems',
+      provider: 'DeepLearning.AI',
+      completion_pct: 100,
+      status: 'completed',
+      certificate_earned: true,
+      is_public: true,
+    });
+    assert.equal(courseRes.status, 201);
+
+    // 7. ECE Skill with preexisting flag
+    const eceRes = await req('POST', '/api/learning/skills', {
+      domain: 'ece',
+      module: 'AI + Embedded Systems',
+      name: 'ESP32',
+      level: 'intermediate',
+      current_proficiency: 65,
+      is_preexisting: true,
+      gap_notes: 'Need INT8 TinyML quantization practice',
+      is_public: true,
+    });
+    assert.equal(eceRes.status, 201);
+
+    const logRes = await req('POST', '/api/learning/logs', {
+      skill_id: eceRes.data.skill.id,
+      domain: 'ece',
+      topic: 'ESP32 I2S audio sampling',
+      duration_minutes: 60,
+      confidence_rating: 4,
+    });
+    assert.equal(logRes.status, 201);
+
+    // 8. Project + Milestone + Public toggle
+    const projRes = await req('POST', '/api/workspace/projects', {
+      title: 'Edge TinyML Acoustic Fault Detector',
+      problem_statement: 'Detect motor bearing faults offline on low-power MCUs',
+      tags: ['AI', 'Embedded Systems', 'IoT'],
+      ai_integration: 'Quantized 1D-CNN in TFLite Micro',
+      ece_integration: 'ESP32-S3 + MEMS microphone + custom PCB',
+      stage: 'prototype',
+      progress_pct: 70,
+      is_public: true,
+    });
+    assert.equal(projRes.status, 201);
+
+    const msRes = await req('POST', `/api/workspace/projects/${projRes.data.project.id}/milestones`, {
+      title: 'Bench validation complete',
+    });
+    assert.equal(msRes.status, 201);
+    await req('PATCH', `/api/workspace/milestones/${msRes.data.milestone.id}`, { completed: true });
+
+    // 9. Hackathon + Workshop + Contact + Career
+    const hackRes = await req('POST', '/api/workspace/hackathons', {
+      name: 'Smart India Hackathon',
+      status: 'submitted',
+      is_public: true,
+    });
+    assert.equal(hackRes.status, 201);
+
+    const wsRes = await req('POST', '/api/workspace/workshops', {
+      title: 'Hands-on Generative AI for ECE Students',
+      organization: 'ECE Department',
+      status: 'completed',
+      attendance_count: 110,
+      is_public: true,
+    });
+    assert.equal(wsRes.status, 201);
+
+    const contactRes = await req('POST', '/api/career-crm/contacts', {
+      name: 'Arun Mehta',
+      designation: 'Founder',
+      company: 'EdgeSilicon Labs',
+      role_type: 'founder',
+      stage: 'mentorship',
+      personal_notes: 'PRIVATE_NOTE_DO_NOT_EXPOSE',
+    });
+    assert.equal(contactRes.status, 201);
+
+    const draftRes = await req('POST', `/api/career-crm/contacts/${contactRes.data.contact.id}/draft-message`, {
+      purpose: 'ask for feedback on Edge TinyML prototype',
+    });
+    assert.equal(draftRes.status, 200);
+    assert.ok(draftRes.data.draft.includes('Arun Mehta'));
+
+    const careerRes = await req('POST', '/api/career-crm/career', {
+      company: 'Qualcomm',
+      job_title: 'Embedded AI Intern',
+      domain: 'Embedded AI',
+      status: 'applied',
+    });
+    assert.equal(careerRes.status, 201);
+
+    // 10. Reviews
+    const dailyRes = await req('POST', '/api/reviews/daily', {
+      learned_today: 'INT8 quantization trade-offs',
+      time_invested_minutes: 90,
+      mood_rating: 5,
+    });
+    assert.equal(dailyRes.status, 201);
+
+    // 11. AI Mentor with Persistent Context
+    const convoRes = await req('POST', '/api/mentor/conversations', {
+      title: 'ECE Roadmap Session',
+      mode: 'ece_technical',
+    });
+    assert.equal(convoRes.status, 201);
+
+    const msgRes = await req('POST', `/api/mentor/conversations/${convoRes.data.conversation.id}/messages`, {
+      content: 'What should I focus on next for TinyML and ESP32?',
+      mode: 'ece_technical',
+    });
+    assert.equal(msgRes.status, 201);
+    assert.ok(msgRes.data.assistantMessage.content.includes('ESP32'));
+
+    // 12. Verify Real Analytics & Unlocked Achievements
+    const dashAfter = await req('GET', '/api/dashboard/overview');
+    assert.equal(dashAfter.status, 200);
+    assert.ok(dashAfter.data.analytics.overallProgress > 0);
+    assert.ok(dashAfter.data.analytics.recentAchievements.length >= 4);
+
+    // 13. Public Profile privacy check (no auth cookie!)
+    const pubRes = await fetch(`${baseUrl}/api/public/profile/dileep-kumar`);
+    assert.equal(pubRes.status, 200);
+    const pubText = await pubRes.text();
+    const pubJson = JSON.parse(pubText);
+    assert.equal(pubJson.projects.length, 1);
+    assert.equal(pubJson.workshops.length, 1);
+    assert.ok(!pubText.includes('PRIVATE_NOTE_DO_NOT_EXPOSE'));
+    assert.ok(!pubText.includes('Qualcomm'));
+
+    // 14. Backup Export
+    const backupRes = await req('GET', '/api/profile/backup/export');
+    assert.equal(backupRes.status, 200);
+    assert.equal(backupRes.data.platform, 'NEXUS 2027');
+    assert.equal(backupRes.data.projects.length, 1);
+
+    console.log('ALL NEXUS 2027 API INTEGRATION TESTS PASSED (14/14 assertions)');
+  } finally {
+    server.close();
+    closeDb();
+    for (const ext of ['', '-wal', '-shm']) {
+      if (fs.existsSync(testDbPath + ext)) fs.unlinkSync(testDbPath + ext);
+    }
+  }
+}
+
+runTests().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

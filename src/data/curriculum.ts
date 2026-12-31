@@ -1,0 +1,153 @@
+export const AI_LEARNING_CATEGORIES = [
+  {
+    key: 'ai_fundamentals',
+    label: 'A. AI Fundamentals',
+    topics: [
+      'Introduction to Artificial Intelligence',
+      'Machine Learning',
+      'Deep Learning',
+      'Neural Networks',
+      'Natural Language Processing',
+      'Computer Vision',
+      'Mathematics and Statistics for AI',
+    ],
+  },
+  {
+    key: 'generative_ai',
+    label: 'B. Modern Generative AI',
+    topics: [
+      'Large Language Models',
+      'Transformers',
+      'Prompt Engineering',
+      'Embeddings',
+      'Vector Databases',
+      'Retrieval-Augmented Generation',
+      'Multimodal AI',
+    ],
+  },
+  {
+    key: 'advanced_ai',
+    label: 'C. Advanced AI Development',
+    topics: [
+      'AI Agents',
+      'Agentic AI',
+      'Multi-Agent Systems',
+      'Tool Calling',
+      'AI Workflows',
+      'Model Context Protocol',
+      'AI Application Development',
+    ],
+  },
+  {
+    key: 'practical_ai',
+    label: 'D. Practical AI Engineering',
+    topics: [
+      'Python for AI',
+      'Model APIs',
+      'Backend AI Integration',
+      'AI Application Deployment',
+      'Model Evaluation',
+      'AI Security and Responsible AI',
+    ],
+  },
+];
+
+export const ECE_MODULES = [
+  {
+    key: 'AI + VLSI',
+    title: 'A. AI + VLSI',
+    description: 'Semiconductor design, RTL verification, and AI-assisted chip engineering.',
+    skills: [
+      { name: 'Semiconductor Fundamentals', miniProjects: ['PN junction & MOSFET I-V curve characterization in Python/LTspice'] },
+      { name: 'Digital IC Design', miniProjects: ['CMOS inverter & NAND gate sizing delay simulation'] },
+      { name: 'RTL Design', miniProjects: ['Parameterizable FIFO & UART controller in RTL'] },
+      { name: 'Verilog / SystemVerilog', miniProjects: ['4-stage pipelined RISC-V ALU with assertions'] },
+      { name: 'Design Verification', miniProjects: ['Constrained-random testbench for AXI-Lite slave'] },
+      { name: 'AI-Assisted Verification', miniProjects: ['LLM-driven SystemVerilog testbench & coverage analyzer'] },
+      { name: 'PPA Optimization Concepts', miniProjects: ['Power-Performance-Area tradeoff study on MAC unit architectures'] },
+      { name: 'AI Applications in Chip Design', miniProjects: ['ML surrogate model for timing slack estimation'] },
+    ],
+  },
+  {
+    key: 'AI + Embedded Systems',
+    title: 'B. AI + Embedded Systems',
+    description: 'Microcontrollers, Edge AI, TinyML, and real-time intelligent IoT hardware.',
+    skills: [
+      { name: 'Microcontrollers', miniProjects: ['Interrupt-driven sensor acquisition node'] },
+      { name: 'ESP32', miniProjects: ['Wi-Fi telemetry & OTA edge inference node'] },
+      { name: 'Arduino', miniProjects: ['Closed-loop PID motor speed controller'] },
+      { name: 'Embedded C', miniProjects: ['Bare-metal ring buffer & SPI driver in C'] },
+      { name: 'Sensor Integration', miniProjects: ['Multi-sensor Kalman filter fusion (IMU + ultrasonic)'] },
+      { name: 'Edge AI', miniProjects: ['Quantized INT8 keyword spotting on microcontroller'] },
+      { name: 'TinyML', miniProjects: ['Vibration anomaly detector on ESP32 using Edge Impulse/TFLite Micro'] },
+      { name: 'Intelligent IoT Systems', miniProjects: ['Smart energy monitor with local anomaly alerts'] },
+      { name: 'Real-Time Processing', miniProjects: ['FreeRTOS multi-tasking pipeline for deterministic sampling'] },
+    ],
+  },
+  {
+    key: 'AI + PCB Design',
+    title: 'C. AI + PCB Design',
+    description: 'Schematics, multi-layer layouts, DRC, simulation, and hardware debugging.',
+    skills: [
+      { name: 'Electronic Circuit Fundamentals', miniProjects: ['Op-amp active bandpass filter & voltage regulator'] },
+      { name: 'Schematic Design', miniProjects: ['ESP32-S3 + USB-C + LiPo charging schematic in KiCad'] },
+      { name: 'PCB Layout', miniProjects: ['2-layer mixed-signal sensor carrier board with clean ground plane'] },
+      { name: 'Component Selection', miniProjects: ['BOM optimization for low-noise buck converter'] },
+      { name: 'Design-Rule Checking', miniProjects: ['Zero-DRC manufacturing-ready Gerber + drill package'] },
+      { name: 'Circuit Simulation', miniProjects: ['Transient & AC sweep validation in LTspice'] },
+      { name: 'AI-Assisted PCB Workflows', miniProjects: ['Automated BOM checker & datasheet pinout verification assistant'] },
+      { name: 'Hardware Debugging', miniProjects: ['Logic analyzer I2C/SPI protocol decode & ripple audit'] },
+    ],
+  },
+  {
+    key: 'Core ECE Subjects',
+    title: 'D. Core ECE Subjects',
+    description: 'Foundational electronics, signals, communications, and control theory.',
+    skills: [
+      { name: 'Analog Electronics', miniProjects: ['BJT/MOSFET amplifier frequency response lab'] },
+      { name: 'Digital Electronics', miniProjects: ['Finite State Machine traffic/elevator controller'] },
+      { name: 'Signals and Systems', miniProjects: ['FFT spectral analysis of noisy ECG/audio signals'] },
+      { name: 'Communication Systems', miniProjects: ['QAM/FSK modulation BER simulation in MATLAB/Python'] },
+      { name: 'Control Systems', miniProjects: ['Root-locus & PID tuning for inverted pendulum'] },
+      { name: 'Electronic Devices and Circuits', miniProjects: ['Diode rectifier & Zener regulation bench study'] },
+      { name: 'Microprocessors and Microcontrollers', miniProjects: ['Memory-mapped I/O & timer peripheral architecture'] },
+    ],
+  },
+  {
+    key: 'Engineering Tools',
+    title: 'E. Engineering Tools',
+    description: 'Industry-standard simulation, CAD, and EDA toolchains.',
+    skills: [
+      { name: 'MATLAB', miniProjects: ['Signal processing & filter design script library'] },
+      { name: 'Simulink', miniProjects: ['Closed-loop DC motor control model'] },
+      { name: 'LTspice', miniProjects: ['Buck converter efficiency & thermal sweep'] },
+      { name: 'KiCad', miniProjects: ['Complete 4-layer ESP32 Edge AI dev board'] },
+      { name: 'EasyEDA', miniProjects: ['Quick-turn SMD breakout board prototype'] },
+      { name: 'Wokwi', miniProjects: ['Virtual ESP32 + OLED + MQTT sensor simulation'] },
+      { name: 'Proteus', miniProjects: ['Microcontroller schematic + virtual oscilloscope test'] },
+      { name: 'Verilog Simulators', miniProjects: ['Icarus Verilog / Verilator waveform verification workflow'] },
+    ],
+  },
+];
+
+export const PERSONAL_SKILL_AREAS = [
+  { module: 'Communication & Presence', name: 'Professional English' },
+  { module: 'Communication & Presence', name: 'Communication' },
+  { module: 'Communication & Presence', name: 'Public Speaking' },
+  { module: 'Communication & Presence', name: 'Presentation Skills' },
+  { module: 'Leadership & Collaboration', name: 'Leadership' },
+  { module: 'Leadership & Collaboration', name: 'Team Management' },
+  { module: 'Leadership & Collaboration', name: 'Networking' },
+  { module: 'Analytical & Career Readiness', name: 'Problem-Solving' },
+  { module: 'Analytical & Career Readiness', name: 'Logical Thinking' },
+  { module: 'Analytical & Career Readiness', name: 'Coding Confidence' },
+  { module: 'Analytical & Career Readiness', name: 'Interview Preparation' },
+];
+
+export const RELIABLE_TECH_SOURCES = [
+  { name: 'Google AI Blog', url: 'https://blog.google/technology/ai/', topic: 'Gemini, Gemma & Google DeepMind releases' },
+  { name: 'Hugging Face Blog', url: 'https://huggingface.co/blog', topic: 'Open-weights models, Transformers & Edge AI' },
+  { name: 'Anthropic Research & News', url: 'https://www.anthropic.com/news', topic: 'Agentic workflows, MCP & AI safety' },
+  { name: 'IEEE Spectrum', url: 'https://spectrum.ieee.org/', topic: 'Semiconductors, VLSI, Embedded & Robotics' },
+  { name: 'Edge Impulse Blog', url: 'https://www.edgeimpulse.com/blog', topic: 'TinyML & Embedded AI deployments' },
+];

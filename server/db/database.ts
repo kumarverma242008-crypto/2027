@@ -1,0 +1,448 @@
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+
+let dbInstance: DatabaseSync | null = null;
+
+export function getDbPath(): string {
+  const configured = process.env.SQLITE_PATH || './data/nexus2027.db';
+  return path.isAbsolute(configured) ? configured : path.resolve(process.cwd(), configured);
+}
+
+export function getDb(): DatabaseSync {
+  if (dbInstance) return dbInstance;
+
+  const dbPath = getDbPath();
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+
+  runMigrations(db);
+  dbInstance = db;
+  return db;
+}
+
+export function closeDb(): void {
+  if (dbInstance) {
+    dbInstance.close();
+    dbInstance = null;
+  }
+}
+
+function runMigrations(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      full_name TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS profiles (
+      id TEXT PRIMARY KEY,
+      user_id TEXT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      slug TEXT UNIQUE NOT NULL,
+      headline TEXT NOT NULL DEFAULT '',
+      bio TEXT NOT NULL DEFAULT '',
+      career_vision TEXT NOT NULL DEFAULT '',
+      avatar_url TEXT NOT NULL DEFAULT '',
+      college TEXT NOT NULL DEFAULT '',
+      degree TEXT NOT NULL DEFAULT 'B.Tech',
+      branch TEXT NOT NULL DEFAULT 'Electronics & Communication Engineering',
+      graduation_year INTEGER DEFAULT 2028,
+      location TEXT NOT NULL DEFAULT '',
+      linkedin_url TEXT NOT NULL DEFAULT '',
+      github_url TEXT NOT NULL DEFAULT '',
+      website_url TEXT NOT NULL DEFAULT '',
+      public_enabled INTEGER NOT NULL DEFAULT 1,
+      public_sections_json TEXT NOT NULL DEFAULT '{"bio":true,"vision":true,"skills":true,"courses":true,"ece":true,"projects":true,"hackathons":true,"workshops":true,"certifications":true,"collaborations":true,"milestones":true,"contact":true}',
+      daily_focus TEXT NOT NULL DEFAULT '',
+      mission_note TEXT NOT NULL DEFAULT 'Learn → Build → Connect → Innovate → Achieve',
+      resume_version TEXT NOT NULL DEFAULT '',
+      resume_checklist_json TEXT NOT NULL DEFAULT '[]',
+      resume_notes TEXT NOT NULL DEFAULT '',
+      linkedin_checklist_json TEXT NOT NULL DEFAULT '[]',
+      linkedin_notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS goals (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      target_date TEXT,
+      progress INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      is_flexible INTEGER NOT NULL DEFAULT 1,
+      milestones_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS projects (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      problem_statement TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'Interdisciplinary',
+      description TEXT NOT NULL DEFAULT '',
+      technologies_json TEXT NOT NULL DEFAULT '[]',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      ai_integration TEXT NOT NULL DEFAULT '',
+      ece_integration TEXT NOT NULL DEFAULT '',
+      team_members_json TEXT NOT NULL DEFAULT '[]',
+      objectives_json TEXT NOT NULL DEFAULT '[]',
+      stage TEXT NOT NULL DEFAULT 'idea',
+      progress_pct INTEGER NOT NULL DEFAULT 0,
+      github_url TEXT NOT NULL DEFAULT '',
+      demo_url TEXT NOT NULL DEFAULT '',
+      docs_url TEXT NOT NULL DEFAULT '',
+      media_json TEXT NOT NULL DEFAULT '[]',
+      challenges TEXT NOT NULL DEFAULT '',
+      results TEXT NOT NULL DEFAULT '',
+      recognition TEXT NOT NULL DEFAULT '',
+      is_public INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS project_milestones (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      due_date TEXT,
+      completed INTEGER NOT NULL DEFAULT 0,
+      completed_at TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      goal_id TEXT REFERENCES goals(id) ON DELETE SET NULL,
+      project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'General',
+      priority TEXT NOT NULL DEFAULT 'medium',
+      due_date TEXT,
+      scheduled_for_today INTEGER NOT NULL DEFAULT 0,
+      completed INTEGER NOT NULL DEFAULT 0,
+      completed_at TEXT,
+      estimated_minutes INTEGER NOT NULL DEFAULT 30,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS skills (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      domain TEXT NOT NULL,
+      module TEXT NOT NULL,
+      name TEXT NOT NULL,
+      level TEXT NOT NULL DEFAULT 'beginner',
+      current_proficiency INTEGER NOT NULL DEFAULT 0,
+      target_proficiency INTEGER NOT NULL DEFAULT 80,
+      is_preexisting INTEGER NOT NULL DEFAULT 0,
+      resources_json TEXT NOT NULL DEFAULT '[]',
+      exercises_json TEXT NOT NULL DEFAULT '[]',
+      mini_projects_json TEXT NOT NULL DEFAULT '[]',
+      revision_status TEXT NOT NULL DEFAULT 'not_started',
+      gap_notes TEXT NOT NULL DEFAULT '',
+      weekly_target_sessions INTEGER NOT NULL DEFAULT 2,
+      practice_count INTEGER NOT NULL DEFAULT 0,
+      last_practiced_at TEXT,
+      self_evaluation TEXT NOT NULL DEFAULT '',
+      feedback_notes TEXT NOT NULL DEFAULT '',
+      is_public INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS courses (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      category TEXT NOT NULL,
+      title TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT '',
+      url TEXT NOT NULL DEFAULT '',
+      completion_pct INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'in_progress',
+      certificate_earned INTEGER NOT NULL DEFAULT 0,
+      certificate_url TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      objectives_json TEXT NOT NULL DEFAULT '[]',
+      resources_json TEXT NOT NULL DEFAULT '[]',
+      lessons_json TEXT NOT NULL DEFAULT '[]',
+      exercises_notes TEXT NOT NULL DEFAULT '',
+      revision_reminder_date TEXT,
+      is_public INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS learning_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      skill_id TEXT REFERENCES skills(id) ON DELETE SET NULL,
+      course_id TEXT REFERENCES courses(id) ON DELETE SET NULL,
+      domain TEXT NOT NULL DEFAULT 'ai',
+      topic TEXT NOT NULL,
+      duration_minutes INTEGER NOT NULL DEFAULT 30,
+      notes TEXT NOT NULL DEFAULT '',
+      confidence_rating INTEGER NOT NULL DEFAULT 3,
+      logged_at TEXT NOT NULL DEFAULT (date('now')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS tech_radar_items (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'AI',
+      ring TEXT NOT NULL DEFAULT 'emerging',
+      description TEXT NOT NULL DEFAULT '',
+      source_url TEXT NOT NULL DEFAULT '',
+      source_name TEXT NOT NULL DEFAULT '',
+      published_date TEXT,
+      is_update INTEGER NOT NULL DEFAULT 0,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS hackathons (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      organizer TEXT NOT NULL DEFAULT '',
+      url TEXT NOT NULL DEFAULT '',
+      registration_deadline TEXT,
+      event_dates TEXT NOT NULL DEFAULT '',
+      theme TEXT NOT NULL DEFAULT '',
+      team_members_json TEXT NOT NULL DEFAULT '[]',
+      problem_statement TEXT NOT NULL DEFAULT '',
+      idea_notes TEXT NOT NULL DEFAULT '',
+      problem_analysis TEXT NOT NULL DEFAULT '',
+      architecture_notes TEXT NOT NULL DEFAULT '',
+      prototype_checklist_json TEXT NOT NULL DEFAULT '[]',
+      pitch_notes TEXT NOT NULL DEFAULT '',
+      presentation_progress INTEGER NOT NULL DEFAULT 0,
+      prototype_status TEXT NOT NULL DEFAULT 'not_started',
+      submission_status TEXT NOT NULL DEFAULT 'not_submitted',
+      status TEXT NOT NULL DEFAULT 'registered',
+      result TEXT NOT NULL DEFAULT '',
+      certificate_url TEXT NOT NULL DEFAULT '',
+      feedback TEXT NOT NULL DEFAULT '',
+      is_public INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS workshops (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      organization TEXT NOT NULL DEFAULT '',
+      contact_person TEXT NOT NULL DEFAULT '',
+      contact_email TEXT NOT NULL DEFAULT '',
+      permission_status TEXT NOT NULL DEFAULT 'not_requested',
+      proposed_date TEXT,
+      confirmed_date TEXT,
+      status TEXT NOT NULL DEFAULT 'idea',
+      topics_json TEXT NOT NULL DEFAULT '[]',
+      objectives_json TEXT NOT NULL DEFAULT '[]',
+      tools_required_json TEXT NOT NULL DEFAULT '[]',
+      presentation_url TEXT NOT NULL DEFAULT '',
+      content_outline_json TEXT NOT NULL DEFAULT '[]',
+      registrations_count INTEGER NOT NULL DEFAULT 0,
+      attendance_count INTEGER NOT NULL DEFAULT 0,
+      feedback_summary TEXT NOT NULL DEFAULT '',
+      outcomes TEXT NOT NULL DEFAULT '',
+      photos_json TEXT NOT NULL DEFAULT '[]',
+      certificates_notes TEXT NOT NULL DEFAULT '',
+      is_public INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS contacts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      designation TEXT NOT NULL DEFAULT '',
+      company TEXT NOT NULL DEFAULT '',
+      role_type TEXT NOT NULL DEFAULT 'industry_pro',
+      linkedin_url TEXT NOT NULL DEFAULT '',
+      email TEXT NOT NULL DEFAULT '',
+      industry TEXT NOT NULL DEFAULT '',
+      how_connected TEXT NOT NULL DEFAULT '',
+      stage TEXT NOT NULL DEFAULT 'identified',
+      conversation_history_json TEXT NOT NULL DEFAULT '[]',
+      last_interaction_date TEXT,
+      follow_up_date TEXT,
+      mentorship_opportunity TEXT NOT NULL DEFAULT '',
+      collaboration_opportunity TEXT NOT NULL DEFAULT '',
+      personal_notes TEXT NOT NULL DEFAULT '',
+      is_public_collaboration INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS career_applications (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      company TEXT NOT NULL,
+      job_title TEXT NOT NULL,
+      opportunity_type TEXT NOT NULL DEFAULT 'internship',
+      domain TEXT NOT NULL DEFAULT 'AI Development',
+      application_url TEXT NOT NULL DEFAULT '',
+      required_skills_json TEXT NOT NULL DEFAULT '[]',
+      application_date TEXT,
+      deadline TEXT,
+      resume_version TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'interested',
+      interview_date TEXT,
+      interview_feedback TEXT NOT NULL DEFAULT '',
+      follow_up_date TEXT,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS mentor_conversations (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'ai_learning',
+      summary TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS mentor_messages (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      conversation_id TEXT NOT NULL REFERENCES mentor_conversations(id) ON DELETE CASCADE,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      context_snapshot_json TEXT NOT NULL DEFAULT '{}',
+      provider_used TEXT NOT NULL DEFAULT 'context_engine',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS daily_reviews (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      review_date TEXT NOT NULL,
+      learned_today TEXT NOT NULL DEFAULT '',
+      practised_today TEXT NOT NULL DEFAULT '',
+      tasks_completed_summary TEXT NOT NULL DEFAULT '',
+      time_invested_minutes INTEGER NOT NULL DEFAULT 0,
+      problems_faced TEXT NOT NULL DEFAULT '',
+      observations TEXT NOT NULL DEFAULT '',
+      tomorrow_priorities_json TEXT NOT NULL DEFAULT '[]',
+      mood_rating INTEGER NOT NULL DEFAULT 4,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (user_id, review_date)
+    );
+
+    CREATE TABLE IF NOT EXISTS weekly_reviews (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      week_start TEXT NOT NULL,
+      week_end TEXT NOT NULL,
+      accomplishments TEXT NOT NULL DEFAULT '',
+      courses_progressed TEXT NOT NULL DEFAULT '',
+      skills_practised TEXT NOT NULL DEFAULT '',
+      project_progress TEXT NOT NULL DEFAULT '',
+      networking_activity TEXT NOT NULL DEFAULT '',
+      opportunities_explored TEXT NOT NULL DEFAULT '',
+      challenges TEXT NOT NULL DEFAULT '',
+      next_week_priorities_json TEXT NOT NULL DEFAULT '[]',
+      ai_analysis TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (user_id, week_start)
+    );
+
+    CREATE TABLE IF NOT EXISTS monthly_reviews (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      month_key TEXT NOT NULL,
+      performance_summary TEXT NOT NULL DEFAULT '',
+      skill_improvement TEXT NOT NULL DEFAULT '',
+      learning_progress TEXT NOT NULL DEFAULT '',
+      project_milestones TEXT NOT NULL DEFAULT '',
+      hackathon_activity TEXT NOT NULL DEFAULT '',
+      workshop_activity TEXT NOT NULL DEFAULT '',
+      networking_progress TEXT NOT NULL DEFAULT '',
+      career_progress TEXT NOT NULL DEFAULT '',
+      areas_to_improve TEXT NOT NULL DEFAULT '',
+      next_month_objectives_json TEXT NOT NULL DEFAULT '[]',
+      ai_analysis TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (user_id, month_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS achievements (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      code TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      category TEXT NOT NULL,
+      unlocked_at TEXT NOT NULL DEFAULT (datetime('now')),
+      criteria_met TEXT NOT NULL DEFAULT '',
+      is_public INTEGER NOT NULL DEFAULT 1,
+      UNIQUE (user_id, code)
+    );
+
+    CREATE TABLE IF NOT EXISTS notifications (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT 'info',
+      link TEXT NOT NULL DEFAULT '/',
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_goals_user ON goals(user_id);
+    CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id);
+    CREATE INDEX IF NOT EXISTS idx_skills_user_domain ON skills(user_id, domain);
+    CREATE INDEX IF NOT EXISTS idx_courses_user ON courses(user_id);
+    CREATE INDEX IF NOT EXISTS idx_logs_user_date ON learning_logs(user_id, logged_at);
+    CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id);
+    CREATE INDEX IF NOT EXISTS idx_hackathons_user ON hackathons(user_id);
+    CREATE INDEX IF NOT EXISTS idx_workshops_user ON workshops(user_id);
+    CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_id);
+    CREATE INDEX IF NOT EXISTS idx_career_user ON career_applications(user_id);
+    CREATE INDEX IF NOT EXISTS idx_mentor_convos_user ON mentor_conversations(user_id);
+    CREATE INDEX IF NOT EXISTS idx_mentor_msgs_convo ON mentor_messages(conversation_id);
+  `);
+}
