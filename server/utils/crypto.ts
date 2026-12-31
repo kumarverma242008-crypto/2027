@@ -49,12 +49,21 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(str, 'base64').toString('utf8');
 }
 
+function resolveJwtSecret(secretOverride?: string): string {
+  const secret = secretOverride || process.env.JWT_SECRET?.trim();
+  if (secret) return secret;
+  if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
+    throw new Error('JWT_SECRET must be configured in production');
+  }
+  return FALLBACK_DEV_SECRET;
+}
+
 export function signToken(
   payload: Omit<JwtPayload, 'iat' | 'exp'>,
   ttlSeconds = 60 * 60 * 24 * 7,
   secretOverride?: string
 ): string {
-  const secret = secretOverride || process.env.JWT_SECRET || FALLBACK_DEV_SECRET;
+  const secret = resolveJwtSecret(secretOverride);
   const now = Math.floor(Date.now() / 1000);
   const fullPayload: JwtPayload = {
     ...payload,
@@ -71,7 +80,7 @@ export function signToken(
 
 export function verifyToken(token: string, secretOverride?: string): JwtPayload | null {
   try {
-    const secret = secretOverride || process.env.JWT_SECRET || FALLBACK_DEV_SECRET;
+    const secret = resolveJwtSecret(secretOverride);
     const parts = token.split('.');
     if (parts.length !== 3) return null;
     const [header, body, sig] = parts;

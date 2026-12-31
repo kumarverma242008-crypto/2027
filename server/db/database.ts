@@ -82,7 +82,7 @@ function getPgPool(): pg.Pool {
     connectionString: connStr,
     max: 5,
     idleTimeoutMillis: 15000,
-    ssl: isLocal ? false : { rejectUnauthorized: false },
+    ssl: isLocal ? false : { rejectUnauthorized: true },
   });
   return pgPool;
 }
