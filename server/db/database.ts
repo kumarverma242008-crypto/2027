@@ -364,6 +364,7 @@ function runMigrations(db: DatabaseSync): void {
       role TEXT NOT NULL,
       content TEXT NOT NULL,
       context_snapshot_json TEXT NOT NULL DEFAULT '{}',
+      actions_json TEXT NOT NULL DEFAULT '[]',
       provider_used TEXT NOT NULL DEFAULT 'context_engine',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -490,6 +491,7 @@ function runMigrations(db: DatabaseSync): void {
   ensureColumn(db, 'profiles', 'evening_digest_time', "TEXT NOT NULL DEFAULT '20:00'");
   ensureColumn(db, 'profiles', 'last_morning_sent_date', 'TEXT');
   ensureColumn(db, 'profiles', 'last_evening_sent_date', 'TEXT');
+  ensureColumn(db, 'mentor_messages', 'actions_json', "TEXT NOT NULL DEFAULT '[]'");
 }
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {

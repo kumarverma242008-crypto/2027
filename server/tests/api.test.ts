@@ -271,7 +271,44 @@ async function runTests() {
     assert.equal(logsRes.status, 200);
     assert.equal(logsRes.data.logs.length, 1);
 
-    console.log('ALL NEXUS 2027 API INTEGRATION TESTS PASSED (15/15 assertions)');
+    // 16. Action-Capable AI Agent: create project, schedule daily tasks, organize info, answer schedule Q&A
+    const agentProj = await req('POST', '/api/agent/chat', {
+      message: 'Create a new project called Autonomous Rover Vision using ESP32 and AI',
+    });
+    assert.equal(agentProj.status, 201);
+    assert.ok(agentProj.data.actions.some((a: any) => a.tool === 'create_project'));
+
+    const agentTasks = await req('POST', '/api/agent/chat', {
+      message: 'Schedule my daily tasks: verify UART driver, benchmark quantization, review notes',
+    });
+    assert.equal(agentTasks.status, 201);
+    assert.ok(agentTasks.data.actions.some((a: any) => a.tool === 'schedule_daily_tasks'));
+
+    const agentScheduleQ = await req('POST', '/api/agent/chat', {
+      message: 'What is on my schedule and projects today?',
+    });
+    assert.equal(agentScheduleQ.status, 201);
+    assert.ok(agentScheduleQ.data.reply.includes('Autonomous Rover Vision'));
+    assert.ok(agentScheduleQ.data.reply.includes('verify UART driver'));
+
+    // 17. Strict Viewer Isolation: private projects stay hidden & disabling public_enabled hides portfolio
+    const arjunSlug = userLogin.data.profileSlug;
+    const arjunPubBefore = await fetch(`${baseUrl}/api/public/profile/${arjunSlug}`);
+    assert.equal(arjunPubBefore.status, 200);
+    const arjunPubJson = (await arjunPubBefore.json()) as any;
+    assert.equal(arjunPubJson.projects.length, 0); // Autonomous Rover Vision was created private!
+
+    await req('PATCH', '/api/profile', { public_enabled: false });
+    const arjunPubDisabled = await fetch(`${baseUrl}/api/public/profile/${arjunSlug}`);
+    assert.equal(arjunPubDisabled.status, 404);
+
+    // Unauthenticated viewer cannot access dashboard or agent
+    await req('POST', '/api/auth/logout');
+    cookieJar = '';
+    const unauthAgent = await req('POST', '/api/agent/chat', { message: 'hello' });
+    assert.equal(unauthAgent.status, 401);
+
+    console.log('ALL NEXUS 2027 API INTEGRATION TESTS PASSED (17/17 assertions)');
   } finally {
     server.close();
     closeDb();

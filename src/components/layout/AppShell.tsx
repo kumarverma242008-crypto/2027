@@ -32,6 +32,7 @@ import { clsx } from 'clsx';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { api } from '../../lib/api';
+import { QuickAgentDrawer } from '../agent/QuickAgentDrawer';
 
 const NAV_GROUPS = [
   {
@@ -79,6 +80,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [agentOpen, setAgentOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
 
@@ -292,6 +294,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Quick AI Agent Trigger */}
+            <button
+              type="button"
+              onClick={() => setAgentOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/15 to-blue-500/15 border border-cyan-500/30 text-xs font-semibold text-cyan-700 dark:text-cyan-300 hover:border-cyan-400 transition-colors"
+            >
+              <Bot className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">AI Agent</span>
+            </button>
+
             {/* Theme Toggle */}
             <button
               type="button"
@@ -422,6 +434,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Page Container */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">{children}</main>
       </div>
+
+      {/* Global Quick AI Agent Drawer */}
+      <QuickAgentDrawer open={agentOpen} onClose={() => setAgentOpen(false)} />
 
       {/* Global Search & Command Palette */}
       {cmdOpen && (

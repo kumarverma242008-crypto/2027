@@ -5,10 +5,10 @@ import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 import { generateId } from '../utils/crypto.js';
 import {
   buildMentorContext,
-  generateMentorReply,
   MENTOR_MODES,
   type MentorMode,
 } from '../services/aiMentor.js';
+import { runAgentTurn } from '../services/aiAgent.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -106,9 +106,14 @@ router.get('/conversations/:id/messages', (req: AuthenticatedRequest, res) => {
     res.status(404).json({ error: 'Conversation not found' });
     return;
   }
-  const messages = db
-    .prepare('SELECT * FROM mentor_messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC')
-    .all(String(req.params.id), req.user!.id);
+  const messages = (
+    db
+      .prepare('SELECT * FROM mentor_messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC')
+      .all(String(req.params.id), req.user!.id) as any[]
+  ).map((m) => ({
+    ...m,
+    actions: safeJsonArray(m.actions_json),
+  }));
   res.json({ conversation: convo, messages });
 });
 
@@ -138,7 +143,7 @@ router.post('/conversations/:id/messages', async (req: AuthenticatedRequest, res
     `INSERT INTO mentor_messages (id, user_id, conversation_id, role, content) VALUES (?, ?, ?, 'user', ?)`
   ).run(userMsgId, req.user!.id, String(req.params.id), content);
 
-  const { reply, providerUsed, context } = await generateMentorReply({
+  const { reply, actions, providerUsed, context } = await runAgentTurn({
     userId: req.user!.id,
     mode,
     userMessage: content,
@@ -147,9 +152,17 @@ router.post('/conversations/:id/messages', async (req: AuthenticatedRequest, res
 
   const assistantMsgId = generateId();
   db.prepare(
-    `INSERT INTO mentor_messages (id, user_id, conversation_id, role, content, context_snapshot_json, provider_used)
-     VALUES (?, ?, ?, 'assistant', ?, ?, ?)`
-  ).run(assistantMsgId, req.user!.id, String(req.params.id), reply, JSON.stringify(context), providerUsed);
+    `INSERT INTO mentor_messages (id, user_id, conversation_id, role, content, context_snapshot_json, actions_json, provider_used)
+     VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?)`
+  ).run(
+    assistantMsgId,
+    req.user!.id,
+    String(req.params.id),
+    reply,
+    JSON.stringify(context),
+    JSON.stringify(actions),
+    providerUsed
+  );
 
   // Auto-title if still default
   let updatedTitle = convo.title;
@@ -161,16 +174,27 @@ router.post('/conversations/:id/messages', async (req: AuthenticatedRequest, res
     `UPDATE mentor_conversations SET title = ?, mode = ?, summary = ?, updated_at = datetime('now') WHERE id = ?`
   ).run(updatedTitle, mode, summarySnippet, String(req.params.id));
 
-  const userMessage = db.prepare('SELECT * FROM mentor_messages WHERE id = ?').get(userMsgId);
-  const assistantMessage = db.prepare('SELECT * FROM mentor_messages WHERE id = ?').get(assistantMsgId);
+  const userMessage = db.prepare('SELECT * FROM mentor_messages WHERE id = ?').get(userMsgId) as any;
+  const assistantMessage = db.prepare('SELECT * FROM mentor_messages WHERE id = ?').get(assistantMsgId) as any;
   const updatedConvo = db.prepare('SELECT * FROM mentor_conversations WHERE id = ?').get(String(req.params.id));
 
   res.status(201).json({
     conversation: updatedConvo,
-    userMessage,
-    assistantMessage,
+    userMessage: { ...userMessage, actions: [] },
+    assistantMessage: { ...assistantMessage, actions },
+    actions,
   });
 });
+
+function safeJsonArray(val: unknown): any[] {
+  if (typeof val !== 'string') return [];
+  try {
+    const parsed = JSON.parse(val);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 router.get('/conversations/:id/export', (req: AuthenticatedRequest, res) => {
   const db = getDb();

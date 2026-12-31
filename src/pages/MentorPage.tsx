@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Bot,
   Plus,
@@ -10,6 +11,8 @@ import {
   Database,
   Sparkles,
   Check,
+  CheckCircle2,
+  ArrowUpRight,
   PanelRightOpen,
   PanelRightClose,
 } from 'lucide-react';
@@ -89,6 +92,7 @@ function FormattedMessage({ content }: { content: string }) {
 }
 
 export function MentorPage() {
+  const navigate = useNavigate();
   const [conversations, setConversations] = useState<MentorConversation[]>([]);
   const [activeConvo, setActiveConvo] = useState<MentorConversation | null>(null);
   const [messages, setMessages] = useState<MentorMessage[]>([]);
@@ -389,16 +393,16 @@ export function MentorPage() {
             {messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto">
                 <Sparkles className="w-8 h-8 text-cyan-500 mb-3" />
-                <h3 className="text-sm font-semibold">Ask anything technical, strategic, or reflective</h3>
+                <h3 className="text-sm font-semibold">Talk to NEXUS AI Agent &amp; Mentor</h3>
                 <p className="text-xs text-slate-500 mt-1">
-                  Your mentor automatically retrieves your saved courses, ECE skills, gaps, projects, goals, and past
-                  reviews so you never have to repeat your background.
+                  Ask questions about your works &amp; schedule, or instruct me to create projects, schedule daily
+                  tasks, and organize &amp; save your notes directly into the database.
                 </p>
                 <div className="flex flex-wrap justify-center gap-2 mt-4">
                   {[
-                    'Review my current skill gaps and suggest a 2-week plan',
-                    'Suggest an AI + ESP32 prototype project idea',
-                    'Help me outline a beginner-friendly student AI workshop',
+                    'Create a new project called Edge AI Sensor Monitor using ESP32',
+                    'Schedule my daily tasks: study Verilog 45m, build RAG API, write daily review',
+                    'What is on my schedule and projects today?',
                   ].map((prompt) => (
                     <button
                       key={prompt}
@@ -415,7 +419,7 @@ export function MentorPage() {
               messages.map((m) => (
                 <div
                   key={m.id}
-                  className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                  className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}
                 >
                     <div
                       className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
@@ -431,6 +435,29 @@ export function MentorPage() {
                       </div>
                     )}
                   </div>
+                  {m.role === 'assistant' && m.actions && m.actions.length > 0 && (
+                    <div className="mt-2 max-w-[85%] w-full space-y-1.5">
+                      {m.actions.map((act, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => navigate(act.route)}
+                          className="w-full flex items-center justify-between gap-2 p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-left hover:border-emerald-400 transition-colors"
+                        >
+                          <div className="flex items-start gap-2 min-w-0">
+                            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 truncate">
+                                {act.label}
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate">{act.detail}</div>
+                            </div>
+                          </div>
+                          <ArrowUpRight className="w-4 h-4 text-emerald-500 shrink-0" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))
             )}

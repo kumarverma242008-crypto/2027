@@ -341,6 +341,7 @@ CREATE TABLE IF NOT EXISTS mentor_messages (
   role TEXT NOT NULL,
   content TEXT NOT NULL,
   context_snapshot_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  actions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
   provider_used TEXT NOT NULL DEFAULT 'context_engine',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

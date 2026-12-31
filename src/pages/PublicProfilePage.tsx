@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import { useParams } from 'react-router-dom';
 import {
   Cpu,
   Github,
@@ -48,11 +48,10 @@ export function PublicProfilePage() {
       <div className="min-h-screen nexus-backdrop flex items-center justify-center p-6">
         <GlassCard className="p-8 max-w-md text-center space-y-3">
           <Cpu className="w-8 h-8 text-cyan-500 mx-auto" />
-          <h1 className="text-xl font-bold">Profile Unavailable</h1>
-          <p className="text-xs text-slate-500">{error || 'This public profile does not exist or is set to private.'}</p>
-          <Link to="/" className="inline-block text-xs text-cyan-500 hover:underline">
-            Go to NEXUS 2027
-          </Link>
+          <h1 className="text-xl font-bold">Portfolio Unavailable</h1>
+          <p className="text-xs text-slate-500">
+            {error || 'This public portfolio is either private or does not exist. Viewers can only see portfolios explicitly published by the owner.'}
+          </p>
         </GlassCard>
       </div>
     );

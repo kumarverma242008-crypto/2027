@@ -263,11 +263,20 @@ export interface MentorConversation {
   updated_at: string;
 }
 
+export interface AgentAction {
+  tool: string;
+  label: string;
+  detail: string;
+  route: string;
+  recordId?: string;
+}
+
 export interface MentorMessage {
   id: string;
   conversation_id: string;
   role: 'user' | 'assistant';
   content: string;
+  actions?: AgentAction[];
   provider_used: string;
   created_at: string;
 }
