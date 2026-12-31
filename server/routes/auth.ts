@@ -4,8 +4,10 @@ import { z } from 'zod';
 import {
   dbGet,
   dbRun,
+  dbTransaction,
   ensureDbReady,
   getDatabaseMode,
+  getJwtSecret,
   isDatabaseConfigured,
 } from '../db/database.js';
 import {
@@ -20,28 +22,30 @@ import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 
 const router = Router();
 
-// Simple in-memory login attempt limiter per IP (protects owner password)
-const failedLoginMap = new Map<string, { count: number; resetAt: number }>();
+// In-memory IP rate limiter for sensitive auth actions (protects owner credentials)
+const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 
-function checkRateLimit(ip: string): boolean {
+function checkRateLimit(bucket: string, ip: string, maxAttempts = 12): boolean {
+  const key = `${bucket}:${ip}`;
   const now = Date.now();
-  const entry = failedLoginMap.get(ip);
+  const entry = rateLimitMap.get(key);
   if (!entry || entry.resetAt < now) return true;
-  return entry.count < 12;
+  return entry.count < maxAttempts;
 }
 
-function recordFailedLogin(ip: string): void {
+function recordAttempt(bucket: string, ip: string, windowMs = 15 * 60 * 1000): void {
+  const key = `${bucket}:${ip}`;
   const now = Date.now();
-  const entry = failedLoginMap.get(ip);
+  const entry = rateLimitMap.get(key);
   if (!entry || entry.resetAt < now) {
-    failedLoginMap.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    rateLimitMap.set(key, { count: 1, resetAt: now + windowMs });
   } else {
     entry.count += 1;
   }
 }
 
-function clearFailedLogin(ip: string): void {
-  failedLoginMap.delete(ip);
+function clearAttempts(bucket: string, ip: string): void {
+  rateLimitMap.delete(`${bucket}:${ip}`);
 }
 
 const registerSchema = z.object({
@@ -77,6 +81,7 @@ function setAuthCookie(req: any, res: any, token: string): void {
 }
 
 router.get('/status', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const dbConfigured = isDatabaseConfigured();
   const dbMode = getDatabaseMode();
   if (!dbConfigured) {
@@ -113,7 +118,7 @@ router.get('/status', async (_req, res) => {
     res.status(500).json({
       dbConfigured: false,
       dbMode,
-      error: err?.message || 'Database check failed',
+      error: process.env.NODE_ENV === 'production' ? 'Database check failed' : err?.message || 'Database check failed',
       hasOwner: false,
       ownerSlug: null,
       publicEnabled: false,
@@ -123,6 +128,12 @@ router.get('/status', async (_req, res) => {
 
 router.post('/register', async (req, res, next) => {
   try {
+    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+    if (!checkRateLimit('register', ip, 10)) {
+      res.status(429).json({ error: 'Too many registration attempts. Please try again later.' });
+      return;
+    }
+
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data' });
@@ -130,17 +141,6 @@ router.post('/register', async (req, res, next) => {
     }
 
     await ensureDbReady();
-
-    // Single-owner security lock: once an owner account exists, prevent random visitors from creating accounts
-    if (process.env.ALLOW_MULTI_USER !== 'true') {
-      const ownerRow = await dbGet<{ c: number }>('SELECT COUNT(*) as c FROM users');
-      if (Number(ownerRow?.c || 0) > 0) {
-        res.status(403).json({
-          error: 'Portfolio owner account already exists. Please sign in with your owner credentials.',
-        });
-        return;
-      }
-    }
 
     const { username, fullName, email, password, college, branch } = parsed.data;
     const normalizedEmail = email && email.trim() ? email.trim().toLowerCase() : null;
@@ -156,77 +156,99 @@ router.post('/register', async (req, res, next) => {
     }
 
     const displayFullName = fullName?.trim() || username?.trim() || 'NEXUS Engineer';
-
-    if (normalizedUsername) {
-      const existingUser = await dbGet('SELECT id FROM users WHERE username = ?', [normalizedUsername]);
-      if (existingUser) {
-        res.status(409).json({ error: 'This username is already taken' });
-        return;
-      }
-    }
-
-    if (normalizedEmail) {
-      const existingEmail = await dbGet('SELECT id FROM users WHERE email = ?', [normalizedEmail]);
-      if (existingEmail) {
-        res.status(409).json({ error: 'An account with this email already exists' });
-        return;
-      }
-    }
-
     const userId = generateId();
     const passwordHash = hashPassword(password);
-
-    let baseSlug = slugify(username?.trim() || displayFullName);
-    let slug = baseSlug;
-    let suffix = 1;
-    while (await dbGet('SELECT id FROM profiles WHERE slug = ?', [slug])) {
-      slug = `${baseSlug}-${suffix++}`;
-    }
-
     const nowStr = new Date().toISOString();
-    await dbRun(
-      'INSERT INTO users (id, username, email, password_hash, full_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [userId, normalizedUsername || null, normalizedEmail, passwordHash, displayFullName, nowStr, nowStr]
-    );
 
-    await dbRun(
-      `INSERT INTO profiles (id, user_id, slug, headline, college, branch, daily_focus, mission_note, notification_email, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        generateId(),
-        userId,
-        slug,
-        'AI & Electronics Engineering Student',
-        college?.trim() || '',
-        branch?.trim() || 'Electronics & Communication Engineering',
-        '',
-        'Learn → Build → Connect → Innovate → Achieve',
-        normalizedEmail || '',
-        nowStr,
-        nowStr,
-      ]
-    );
+    const createdSlug = await dbTransaction(async (tx) => {
+      // Atomic single-owner lock inside transaction
+      if (process.env.ALLOW_MULTI_USER !== 'true') {
+        const ownerRow = await tx.get<{ c: number }>('SELECT COUNT(*) as c FROM users');
+        if (Number(ownerRow?.c || 0) > 0) {
+          throw Object.assign(
+            new Error('Portfolio owner account already exists. Please sign in with your owner credentials.'),
+            { status: 403 }
+          );
+        }
+      }
 
-    await dbRun(
-      `INSERT INTO notifications (id, user_id, title, message, type, link, created_at)
-       VALUES (?, ?, ?, ?, 'welcome', '/settings', ?)`,
-      [
-        generateId(),
-        userId,
-        'Welcome to NEXUS 2027',
-        'Complete your profile and add your notification email in Profile & Settings to receive 8:00 AM & 8:00 PM daily digests.',
-        nowStr,
-      ]
-    );
+      if (normalizedUsername) {
+        const existingUser = await tx.get('SELECT id FROM users WHERE username = ?', [normalizedUsername]);
+        if (existingUser) {
+          throw Object.assign(new Error('This username is already taken'), { status: 409 });
+        }
+      }
 
-    const token = signToken({ sub: userId, email: normalizedEmail || normalizedUsername, name: displayFullName });
+      if (normalizedEmail) {
+        const existingEmail = await tx.get('SELECT id FROM users WHERE email = ?', [normalizedEmail]);
+        if (existingEmail) {
+          throw Object.assign(new Error('An account with this email already exists'), { status: 409 });
+        }
+      }
+
+      const baseSlug = slugify(username?.trim() || displayFullName);
+      let slug = baseSlug;
+      let suffix = 1;
+      while (await tx.get('SELECT id FROM profiles WHERE slug = ?', [slug])) {
+        slug = `${baseSlug}-${suffix++}`;
+      }
+
+      await tx.run(
+        'INSERT INTO users (id, username, email, password_hash, full_name, token_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
+        [userId, normalizedUsername || null, normalizedEmail, passwordHash, displayFullName, nowStr, nowStr]
+      );
+
+      await tx.run(
+        `INSERT INTO profiles (id, user_id, slug, headline, college, branch, daily_focus, mission_note, notification_email, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          generateId(),
+          userId,
+          slug,
+          'AI & Electronics Engineering Student',
+          college?.trim() || '',
+          branch?.trim() || 'Electronics & Communication Engineering',
+          '',
+          'Learn → Build → Connect → Innovate → Achieve',
+          normalizedEmail || '',
+          nowStr,
+          nowStr,
+        ]
+      );
+
+      await tx.run(
+        `INSERT INTO notifications (id, user_id, title, message, type, link, created_at)
+         VALUES (?, ?, ?, ?, 'welcome', '/settings', ?)`,
+        [
+          generateId(),
+          userId,
+          'Welcome to NEXUS 2027',
+          'Complete your profile and add your notification email in Profile & Settings to receive 8:00 AM & 8:00 PM daily digests.',
+          nowStr,
+        ]
+      );
+
+      return slug;
+    });
+
+    const secret = await getJwtSecret();
+    const token = signToken(
+      { sub: userId, email: normalizedEmail || normalizedUsername, name: displayFullName, tv: 1 },
+      60 * 60 * 24 * 7,
+      secret
+    );
     setAuthCookie(req, res, token);
 
     res.status(201).json({
       user: { id: userId, username: normalizedUsername, email: normalizedEmail || '', fullName: displayFullName },
-      profileSlug: slug,
+      profileSlug: createdSlug,
     });
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.status === 403 || err?.status === 409) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    recordAttempt('register', String(req.ip || 'unknown'));
     next(err);
   }
 });
@@ -234,7 +256,7 @@ router.post('/register', async (req, res, next) => {
 router.post('/login', async (req, res, next) => {
   try {
     const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
-    if (!checkRateLimit(ip)) {
+    if (!checkRateLimit('login', ip, 12)) {
       res.status(429).json({ error: 'Too many failed login attempts. Please try again in 15 minutes.' });
       return;
     }
@@ -254,19 +276,25 @@ router.post('/login', async (req, res, next) => {
       email: string | null;
       password_hash: string;
       full_name: string;
-    }>('SELECT id, username, email, password_hash, full_name FROM users WHERE username = ? OR email = ?', [
+      token_version: number | null;
+    }>('SELECT id, username, email, password_hash, full_name, token_version FROM users WHERE username = ? OR email = ?', [
       rawIdentifier,
       rawIdentifier,
     ]);
 
     if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
-      recordFailedLogin(ip);
+      recordAttempt('login', ip);
       res.status(401).json({ error: 'Invalid username/email or password' });
       return;
     }
 
-    clearFailedLogin(ip);
-    const token = signToken({ sub: user.id, email: user.email || user.username || '', name: user.full_name });
+    clearAttempts('login', ip);
+    const secret = await getJwtSecret();
+    const token = signToken(
+      { sub: user.id, email: user.email || user.username || '', name: user.full_name, tv: Number(user.token_version ?? 1) },
+      60 * 60 * 24 * 7,
+      secret
+    );
     setAuthCookie(req, res, token);
 
     const profile = await dbGet<{ slug: string }>('SELECT slug FROM profiles WHERE user_id = ?', [user.id]);
@@ -287,6 +315,7 @@ router.post('/logout', (_req, res) => {
 
 router.get('/me', requireAuth, async (req: AuthenticatedRequest, res, next) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     const profile = await dbGet('SELECT * FROM profiles WHERE user_id = ?', [req.user!.id]);
     res.json({
       user: req.user,
@@ -299,6 +328,13 @@ router.get('/me', requireAuth, async (req: AuthenticatedRequest, res, next) => {
 
 router.post('/forgot-password', async (req, res, next) => {
   try {
+    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+    if (!checkRateLimit('forgot', ip, 6)) {
+      res.status(429).json({ error: 'Too many password reset requests. Please wait 15 minutes.' });
+      return;
+    }
+    recordAttempt('forgot', ip);
+
     const schema = z.object({ identifier: z.string().min(1).optional(), email: z.string().min(1).optional() });
     const parsed = schema.safeParse(req.body);
     const raw = parsed.success ? (parsed.data.identifier || parsed.data.email || '').trim().toLowerCase() : '';
@@ -339,6 +375,12 @@ router.post('/forgot-password', async (req, res, next) => {
 
 router.post('/reset-password', async (req, res, next) => {
   try {
+    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+    if (!checkRateLimit('reset', ip, 10)) {
+      res.status(429).json({ error: 'Too many password reset attempts. Please try again in 15 minutes.' });
+      return;
+    }
+
     const schema = z.object({
       token: z.string().min(10),
       newPassword: z.string().min(8).max(128),
@@ -356,16 +398,21 @@ router.post('/reset-password', async (req, res, next) => {
     );
 
     if (!row || row.used_at || new Date(row.expires_at).getTime() < Date.now()) {
+      recordAttempt('reset', ip);
       res.status(400).json({ error: 'Reset token is invalid or expired' });
       return;
     }
 
+    clearAttempts('reset', ip);
     const newHash = hashPassword(parsed.data.newPassword);
     const nowStr = new Date().toISOString();
-    await dbRun(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, [newHash, nowStr, row.user_id]);
+    await dbRun(
+      `UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1, updated_at = ? WHERE id = ?`,
+      [newHash, nowStr, row.user_id]
+    );
     await dbRun(`UPDATE password_reset_tokens SET used_at = ? WHERE id = ?`, [nowStr, row.id]);
 
-    res.json({ ok: true, message: 'Password updated successfully. You can now sign in.' });
+    res.json({ ok: true, message: 'Password updated successfully. All older sessions were signed out.' });
   } catch (err) {
     next(err);
   }
@@ -383,22 +430,33 @@ router.post('/change-password', requireAuth, async (req: AuthenticatedRequest, r
       return;
     }
 
-    const user = await dbGet<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = ?', [
-      req.user!.id,
-    ]);
+    const user = await dbGet<{ password_hash: string; token_version: number | null; email: string | null; username: string | null; full_name: string }>(
+      'SELECT password_hash, token_version, email, username, full_name FROM users WHERE id = ?',
+      [req.user!.id]
+    );
 
     if (!user || !verifyPassword(parsed.data.currentPassword, user.password_hash)) {
       res.status(401).json({ error: 'Current password is incorrect' });
       return;
     }
 
-    await dbRun(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, [
+    const nextVersion = Number(user.token_version ?? 1) + 1;
+    await dbRun(`UPDATE users SET password_hash = ?, token_version = ?, updated_at = ? WHERE id = ?`, [
       hashPassword(parsed.data.newPassword),
+      nextVersion,
       new Date().toISOString(),
       req.user!.id,
     ]);
 
-    res.json({ ok: true, message: 'Password updated' });
+    const secret = await getJwtSecret();
+    const freshToken = signToken(
+      { sub: req.user!.id, email: user.email || user.username || '', name: user.full_name, tv: nextVersion },
+      60 * 60 * 24 * 7,
+      secret
+    );
+    setAuthCookie(req, res, freshToken);
+
+    res.json({ ok: true, message: 'Password updated and older sessions revoked' });
   } catch (err) {
     next(err);
   }

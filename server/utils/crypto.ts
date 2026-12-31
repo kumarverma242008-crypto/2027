@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'nexus-2027-dev-secret-change-in-production';
+const FALLBACK_DEV_SECRET = 'nexus-2027-dev-secret-change-in-production';
 
 export function generateId(): string {
   return crypto.randomUUID();
@@ -30,6 +30,7 @@ export interface JwtPayload {
   sub: string;
   email: string;
   name: string;
+  tv?: number;
   iat: number;
   exp: number;
 }
@@ -48,7 +49,12 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(str, 'base64').toString('utf8');
 }
 
-export function signToken(payload: Omit<JwtPayload, 'iat' | 'exp'>, ttlSeconds = 60 * 60 * 24 * 7): string {
+export function signToken(
+  payload: Omit<JwtPayload, 'iat' | 'exp'>,
+  ttlSeconds = 60 * 60 * 24 * 7,
+  secretOverride?: string
+): string {
+  const secret = secretOverride || process.env.JWT_SECRET || FALLBACK_DEV_SECRET;
   const now = Math.floor(Date.now() / 1000);
   const fullPayload: JwtPayload = {
     ...payload,
@@ -58,18 +64,19 @@ export function signToken(payload: Omit<JwtPayload, 'iat' | 'exp'>, ttlSeconds =
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const body = base64UrlEncode(JSON.stringify(fullPayload));
   const signature = base64UrlEncode(
-    crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${body}`).digest()
+    crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest()
   );
   return `${header}.${body}.${signature}`;
 }
 
-export function verifyToken(token: string): JwtPayload | null {
+export function verifyToken(token: string, secretOverride?: string): JwtPayload | null {
   try {
+    const secret = secretOverride || process.env.JWT_SECRET || FALLBACK_DEV_SECRET;
     const parts = token.split('.');
     if (parts.length !== 3) return null;
     const [header, body, sig] = parts;
     const expectedSig = base64UrlEncode(
-      crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${body}`).digest()
+      crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest()
     );
     const sigBuf = Buffer.from(sig);
     const expectedBuf = Buffer.from(expectedSig);

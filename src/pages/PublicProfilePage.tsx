@@ -21,6 +21,21 @@ import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 import { GlassCard, Badge, ProgressBar, SkeletonBlock, btnSecondary } from '../components/ui/Primitives';
 
+function safeHref(url?: string): string | undefined {
+  if (!url || typeof url !== 'string') return undefined;
+  const trimmed = url.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function PublicProfilePage({ featured = false }: { featured?: boolean }) {
   const { slug } = useParams<{ slug: string }>();
   const { theme, toggleTheme } = useTheme();
@@ -121,9 +136,9 @@ export function PublicProfilePage({ featured = false }: { featured?: boolean }) 
         {/* Hero */}
         <GlassCard className="p-6 sm:p-8 flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div className="flex items-start gap-5">
-            {profile.avatar_url ? (
+            {safeHref(profile.avatar_url) ? (
               <img
-                src={profile.avatar_url}
+                src={safeHref(profile.avatar_url)}
                 alt={profile.full_name}
                 className="w-20 h-20 rounded-2xl object-cover border border-cyan-500/30 shrink-0"
               />
@@ -150,31 +165,31 @@ export function PublicProfilePage({ featured = false }: { featured?: boolean }) 
           </div>
 
           <div className="flex flex-wrap gap-2 shrink-0">
-            {profile.linkedin_url && (
+            {safeHref(profile.linkedin_url) && (
               <a
-                href={profile.linkedin_url}
+                href={safeHref(profile.linkedin_url)}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium hover:border-cyan-500/40"
               >
                 <Linkedin className="w-4 h-4 text-blue-500" /> LinkedIn
               </a>
             )}
-            {profile.github_url && (
+            {safeHref(profile.github_url) && (
               <a
-                href={profile.github_url}
+                href={safeHref(profile.github_url)}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium hover:border-cyan-500/40"
               >
                 <Github className="w-4 h-4" /> GitHub
               </a>
             )}
-            {profile.website_url && (
+            {safeHref(profile.website_url) && (
               <a
-                href={profile.website_url}
+                href={safeHref(profile.website_url)}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium hover:border-cyan-500/40"
               >
                 <Globe className="w-4 h-4 text-cyan-500" /> Website
@@ -219,13 +234,13 @@ export function PublicProfilePage({ featured = false }: { featured?: boolean }) 
                     </div>
                   )}
                   <div className="flex gap-3 text-xs pt-1">
-                    {p.github_url && (
-                      <a href={p.github_url} target="_blank" rel="noreferrer" className="text-cyan-500 hover:underline inline-flex items-center gap-1">
+                    {safeHref(p.github_url) && (
+                      <a href={safeHref(p.github_url)} target="_blank" rel="noopener noreferrer" className="text-cyan-500 hover:underline inline-flex items-center gap-1">
                         GitHub <ExternalLink className="w-3 h-3" />
                       </a>
                     )}
-                    {p.demo_url && (
-                      <a href={p.demo_url} target="_blank" rel="noreferrer" className="text-cyan-500 hover:underline inline-flex items-center gap-1">
+                    {safeHref(p.demo_url) && (
+                      <a href={safeHref(p.demo_url)} target="_blank" rel="noopener noreferrer" className="text-cyan-500 hover:underline inline-flex items-center gap-1">
                         Demo <ExternalLink className="w-3 h-3" />
                       </a>
                     )}

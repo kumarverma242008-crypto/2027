@@ -344,7 +344,41 @@ async function runTests() {
     const unauthAgent = await req('POST', '/api/agent/chat', { message: 'hello' });
     assert.equal(unauthAgent.status, 401);
 
-    console.log('ALL NEXUS 2027 API INTEGRATION TESTS PASSED (19/19 assertions)');
+    // 18. Security checks: cross-origin state mutation blocked & password change revokes older sessions
+    const csrfBlocked = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example.com',
+      },
+      body: JSON.stringify({ identifier: 'arjun_ece', password: 'UsernamePass2027!' }),
+    });
+    assert.equal(csrfBlocked.status, 403);
+
+    const loginForRevoke = await req('POST', '/api/auth/login', {
+      identifier: 'arjun_ece',
+      password: 'UsernamePass2027!',
+    });
+    assert.equal(loginForRevoke.status, 200);
+    const oldCookie = cookieJar;
+
+    const pwChange = await req('POST', '/api/auth/change-password', {
+      currentPassword: 'UsernamePass2027!',
+      newPassword: 'UpdatedPass2027!',
+    });
+    assert.equal(pwChange.status, 200);
+
+    // Old stolen cookie should now be rejected because token_version incremented
+    const oldSessionCheck = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: oldCookie },
+    });
+    assert.equal(oldSessionCheck.status, 401);
+
+    // New rotated cookie stays valid
+    const newSessionCheck = await req('GET', '/api/auth/me');
+    assert.equal(newSessionCheck.status, 200);
+
+    console.log('ALL NEXUS 2027 API INTEGRATION TESTS PASSED (22/22 assertions)');
   } finally {
     server.close();
     await closeDb();

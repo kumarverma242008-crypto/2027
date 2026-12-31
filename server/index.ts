@@ -17,6 +17,17 @@ import profileRoutes, { publicProfileRouter } from './routes/profile.js';
 import digestRoutes from './routes/digests.js';
 import agentRoutes from './routes/agent.js';
 
+function getAllowedOrigins(): Set<string> {
+  const allowed = new Set<string>(['http://localhost:5173', 'http://localhost:3001', 'http://127.0.0.1:5173', 'http://127.0.0.1:3001']);
+  if (process.env.APP_URL) allowed.add(process.env.APP_URL.trim().replace(/\/+$/, ''));
+  if (process.env.VERCEL_URL) allowed.add(`https://${process.env.VERCEL_URL.trim()}`);
+  if (process.env.VERCEL_BRANCH_URL) allowed.add(`https://${process.env.VERCEL_BRANCH_URL.trim()}`);
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    allowed.add(`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`);
+  }
+  return allowed;
+}
+
 export function createApp() {
   if (isDatabaseConfigured()) {
     void ensureDbReady().catch((err) => {
@@ -25,19 +36,47 @@ export function createApp() {
   }
 
   const app = express();
+  app.set('trust proxy', 1);
+
   app.use(
     helmet({
       contentSecurityPolicy: false,
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
     })
   );
+
+  const allowedOrigins = getAllowedOrigins();
   app.use(
     cors({
-      origin: process.env.APP_URL || 'http://localhost:5173',
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true);
+        if (allowedOrigins.has(origin)) return callback(null, true);
+        return callback(null, false);
+      },
       credentials: true,
     })
   );
   app.use(express.json({ limit: '5mb' }));
   app.use(cookieParser());
+
+  // Defense-in-depth CSRF Origin verification for mutating API requests
+  app.use('/api', (req, res, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+      return next();
+    }
+    const origin = req.headers.origin;
+    if (!origin) return next();
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+      if (originHost === requestHost || allowedOrigins.has(origin)) {
+        return next();
+      }
+      res.status(403).json({ error: 'Cross-origin state mutation blocked' });
+    } catch {
+      res.status(403).json({ error: 'Invalid request origin' });
+    }
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -73,7 +112,12 @@ export function createApp() {
 
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     console.error('Unhandled API Error:', err);
-    res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
+    const status = typeof err?.status === 'number' ? err.status : 500;
+    const message =
+      status >= 500 && process.env.NODE_ENV === 'production' && err?.name !== 'DatabaseConfigError'
+        ? 'Internal server error'
+        : err?.message || 'Internal server error';
+    res.status(status).json({ error: message });
   });
 
   return app;

@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import pg from 'pg';
@@ -22,6 +23,7 @@ export interface DbClient {
 let sqliteInstance: DatabaseSync | null = null;
 let pgPool: pg.Pool | null = null;
 let initPromise: Promise<void> | null = null;
+let cachedDbJwtSecret: string | null = null;
 
 export function getPostgresUrl(): string {
   return (
@@ -138,6 +140,7 @@ export async function ensureDbReady(): Promise<void> {
 
 export async function closeDb(): Promise<void> {
   initPromise = null;
+  cachedDbJwtSecret = null;
   if (sqliteInstance) {
     sqliteInstance.close();
     sqliteInstance = null;
@@ -146,6 +149,22 @@ export async function closeDb(): Promise<void> {
     await pgPool.end();
     pgPool = null;
   }
+}
+
+export async function getJwtSecret(): Promise<string> {
+  const envSecret = process.env.JWT_SECRET?.trim();
+  if (envSecret && envSecret.length >= 16) return envSecret;
+  if (cachedDbJwtSecret) return cachedDbJwtSecret;
+
+  await ensureDbReady();
+  const generated = crypto.randomBytes(48).toString('hex');
+  await dbRun(
+    `INSERT INTO system_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING`,
+    ['jwt_secret', generated]
+  );
+  const row = await dbGet<{ value: string }>(`SELECT value FROM system_settings WHERE key = ?`, ['jwt_secret']);
+  cachedDbJwtSecret = row?.value || generated;
+  return cachedDbJwtSecret;
 }
 
 export async function dbAll<T = any>(sql: string, params: any[] = []): Promise<T[]> {
@@ -232,7 +251,13 @@ function getSharedSchemaStatements(isPg: boolean): string[] {
       email TEXT UNIQUE,
       password_hash TEXT NOT NULL,
       full_name TEXT NOT NULL,
+      token_version INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS system_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
       updated_at TEXT NOT NULL DEFAULT ${tsDefault}
     )`,
     `CREATE TABLE IF NOT EXISTS password_reset_tokens (
@@ -653,6 +678,7 @@ async function runPostgresMigrations(pool: pg.Pool): Promise<void> {
     const alterStmts = [
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT UNIQUE`,
       `ALTER TABLE users ALTER COLUMN email DROP NOT NULL`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1`,
       `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS notification_email TEXT NOT NULL DEFAULT ''`,
       `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS digest_timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata'`,
       `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS morning_digest_enabled INTEGER NOT NULL DEFAULT 1`,
@@ -677,6 +703,7 @@ function runSqliteMigrations(db: DatabaseSync): void {
   }
   ensureColumn(db, 'users', 'username', 'TEXT');
   migrateUsersNullableEmail(db);
+  ensureColumn(db, 'users', 'token_version', 'INTEGER NOT NULL DEFAULT 1');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username);');
   ensureColumn(db, 'profiles', 'notification_email', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'profiles', 'digest_timezone', "TEXT NOT NULL DEFAULT 'Asia/Kolkata'");
