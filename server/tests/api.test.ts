@@ -375,19 +375,45 @@ async function runTests() {
     assert.equal(test5Weekly.status, 201);
     assert.ok(test5Weekly.data.reply.includes('hours'));
 
-    // TEST 6: Add task to tomorrow
+    // TEST 6: Add task to tomorrow (direct + polite natural phrasings + multi-turn slot-filling)
     const test6Tomorrow = await req('POST', '/api/agent/chat', {
       message: 'Add PCB design revision to tomorrow.',
     });
     assert.equal(test6Tomorrow.status, 201);
     assert.ok(test6Tomorrow.data.actions.some((a: any) => a.tool === 'create_task'));
 
-    // TEST 9: Unrelated general knowledge question without DB mutation
+    const politeOneTurn = await req('POST', '/api/agent/chat', {
+      message: "Can you add revise Signals and Systems to my schedule for tomorrow's work?",
+    });
+    assert.equal(politeOneTurn.status, 201);
+    assert.ok(politeOneTurn.data.actions.some((a: any) => a.tool === 'create_task'));
+
+    const politeSlotAsk = await req('POST', '/api/agent/chat', {
+      message: "Can you add a task in my schedule for tomorrow's work?",
+    });
+    assert.equal(politeSlotAsk.status, 201);
+    assert.ok(/what task would you like me to put down for tomorrow/i.test(politeSlotAsk.data.reply));
+
+    const politeSlotAnswer = await req('POST', '/api/agent/chat', {
+      message: 'Build ESP32 MQTT sensor node',
+    });
+    assert.equal(politeSlotAnswer.status, 201);
+    assert.ok(politeSlotAnswer.data.actions.some((a: any) => a.tool === 'create_task'));
+
+    const politeComplete = await req('POST', '/api/agent/chat', {
+      message: 'Can you mark Build ESP32 MQTT sensor node as completed?',
+    });
+    assert.equal(politeComplete.status, 201);
+    assert.ok(politeComplete.data.actions.some((a: any) => a.tool === 'complete_task'));
+
+    // TEST 9: Unrelated general knowledge question without DB mutation + friendly mentored tone
     const test9General = await req('POST', '/api/agent/chat', {
       message: 'What is backpropagation in neural networks?',
     });
     assert.equal(test9General.status, 201);
     assert.equal(test9General.data.actions.length, 0);
+    assert.ok(!test9General.data.reply.includes('Context-Grounded Mode'));
+    assert.ok(test9General.data.reply.includes('Backpropagation'));
 
     // TEST 10: Ambiguous instruction triggers clarification instead of guessing
     const test10Ambiguous = await req('POST', '/api/agent/chat', {

@@ -155,10 +155,12 @@ router.post('/conversations/:id/messages', async (req: AuthenticatedRequest, res
     }
 
     const mode = (req.body?.mode || convo.mode || 'ai_learning') as MentorMode;
-    const previousMessages = await dbAll<{ role: 'user' | 'assistant'; content: string }>(
-      'SELECT role, content FROM mentor_messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT 20',
-      [String(req.params.id)]
-    );
+    const previousMessages = (
+      await dbAll<{ role: 'user' | 'assistant'; content: string }>(
+        'SELECT role, content FROM mentor_messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 20',
+        [String(req.params.id)]
+      )
+    ).reverse();
 
     const userMsgId = generateId();
     await dbRun(

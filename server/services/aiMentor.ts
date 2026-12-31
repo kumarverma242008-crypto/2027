@@ -209,131 +209,93 @@ function buildGroundedLocalMentorReply(
   userMessage: string,
   ctx: RetrievedMentorContext
 ): string {
-  const lower = userMessage.toLowerCase();
-  const modeInfo = MENTOR_MODES[mode];
+  const lower = userMessage.toLowerCase().trim();
+  const firstName = ctx.userName?.split(' ')[0] || 'there';
+  const isTelugu = /\b(nenu|naaku|ivala|repu|ela|em|gurinchi|chesanu|chupinchu)\b|[\u0C00-\u0C7F]/i.test(userMessage);
+
+  // Warm greeting handling
+  if (/^(hi|hello|hey|good\s+(?:morning|afternoon|evening)|namaste|ela\s+unnav|hi\s+nexus|hello\s+nexus)[!.,\s]*$/i.test(lower)) {
+    const focusNote = ctx.profile.dailyFocus
+      ? `Right now your focus is set to **${ctx.profile.dailyFocus}**.`
+      : `Tell me what you're working on today or ask me to add tasks to your schedule.`;
+    return isTelugu
+      ? `Hey ${firstName}! Nenu baagunnanu, thanks for asking. ${focusNote} Eeroju manam em plan cheddam?`
+      : `Hey ${firstName}! Great to see you. ${focusNote} How can I help you move forward today?`;
+  }
+
+  // Specific AI / ECE mentoring answers (without fabricating user data)
+  if (/backpropagation|gradient\s+descent|neural\s+network/i.test(lower)) {
+    return [
+      `Great question, ${firstName}! **Backpropagation** is simply how a neural network figures out which weights caused an error and how much to adjust each one.`,
+      ``,
+      `1. **Forward pass:** Inputs flow through weights and activations to produce a prediction.`,
+      `2. **Loss:** We measure how far off the prediction is from the true label.`,
+      `3. **Backward pass (Chain Rule):** Starting from the loss, we compute gradients layer-by-layer backward so each weight shifts slightly in the direction that shrinks error.`,
+      ``,
+      `If you'd like, I can schedule a 30-minute Python micro-exercise to code a 2-layer backprop loop from scratch—just say _"Add code tiny backprop in Python to tomorrow's schedule"_.`,
+    ].join('\n');
+  }
+
+  if (/confused|where\s+to\s+start|how\s+to\s+start|ai\s+agents?|tool\s+calling|rag|transformers?/i.test(lower)) {
+    const projectHook =
+      ctx.projects.length > 0
+        ? `Since you're already building **${ctx.projects[0].title}**, connecting theory straight to your project will make it stick fast.`
+        : `Pairing each concept with a 20-line Python script makes it much easier than passive reading.`;
+    return [
+      `Let's break this down calmly, ${firstName}. ${projectHook}`,
+      ``,
+      `- **If learning AI Agents:** Start with **structured JSON outputs -> tool calling -> conversation memory**, because those three pieces let an assistant actually take actions instead of just chatting.`,
+      `- **If learning RAG / LLMs:** Build a tiny pipeline first: *chunk text -> create embeddings -> retrieve top-3 matches -> answer grounded strictly in those chunks*.`,
+      ``,
+      `Want me to add a focused 30-minute practice task for this to your schedule?`,
+    ].join('\n');
+  }
 
   const lines: string[] = [];
-  lines.push(`**[${modeInfo.label} · Context-Grounded Mode]**`);
   lines.push(
-    `_Note: Running on the local context-grounded engine (configure GEMINI_API_KEY on the server for live generative LLM responses). Everything below reflects only what is currently saved in your NEXUS 2027 database._\n`
+    isTelugu
+      ? `Hey ${firstName}! Mee workspace lo unna real details base chesukoni naa suggestion idigo:`
+      : `Hey ${firstName}, glad you reached out! Based on what's currently in your NEXUS workspace, here is how I'd suggest approaching this:`
   );
-
-  lines.push(`Hi ${ctx.userName}, here is what I retrieved from your workspace to address your prompt:\n`);
+  lines.push('');
 
   const summaryBullets: string[] = [];
-  if (ctx.profile.dailyFocus) summaryBullets.push(`- **Current Daily Focus:** ${ctx.profile.dailyFocus}`);
+  if (ctx.profile.dailyFocus) summaryBullets.push(`- **Current Focus:** ${ctx.profile.dailyFocus}`);
   if (ctx.courses.length > 0) {
     const active = ctx.courses.filter((c) => c.status !== 'completed');
     summaryBullets.push(
-      `- **Courses Tracked:** ${ctx.courses.length} total (${active.length} active: ${
-        active
-          .slice(0, 3)
-          .map((c) => `${c.title} [${c.completionPct}%]`)
-          .join(', ') || 'all completed'
-      })`
+      `- **Courses:** ${active.length > 0 ? active.slice(0, 3).map((c) => `${c.title} (${c.completionPct}%)`).join(', ') : `${ctx.courses.length} completed`}`
     );
-  } else {
-    summaryBullets.push(`- **Courses Tracked:** None recorded yet in AI Learning Academy.`);
   }
-
-  if (ctx.skills.length > 0) {
-    summaryBullets.push(
-      `- **Skills Logged:** ${ctx.skills.length} total. Lowest proficiency / gaps: ${
-        ctx.weaknessesAndGaps.slice(0, 3).join('; ') || 'No major gaps flagged yet'
-      }.`
-    );
-  } else {
-    summaryBullets.push(`- **Skills Logged:** None recorded yet.`);
+  if (ctx.skills.length > 0 && ctx.weaknessesAndGaps.length > 0) {
+    summaryBullets.push(`- **Skills to sharpen next:** ${ctx.weaknessesAndGaps.slice(0, 3).join('; ')}`);
   }
-
   if (ctx.projects.length > 0) {
-    summaryBullets.push(
-      `- **Projects:** ${ctx.projects.map((p) => `${p.title} (${p.stage}, ${p.progressPct}%)`).join(', ')}`
+    summaryBullets.push(`- **Active Projects:** ${ctx.projects.slice(0, 3).map((p) => `${p.title} (${p.stage}, ${p.progressPct}%)`).join(', ')}`);
+  }
+  if (summaryBullets.length > 0) {
+    lines.push(summaryBullets.join('\n'));
+    lines.push('');
+  }
+
+  if (mode === 'ece_technical' || /vlsi|esp32|pcb|verilog|embedded|tinyml|ece/i.test(lower)) {
+    lines.push(
+      `For your **ECE + AI track**, pick one concrete hardware-software bridge right now—like running TinyML on ESP32 or writing a clean Verilog testbench—and ship a small working simulation before adding complexity.`
+    );
+  } else if (mode === 'career_industry' || /intern|resume|linkedin|interview|career|job/i.test(lower)) {
+    lines.push(
+      `For **career & internships**, focus on 2–3 well-documented projects that show real problem-solving, keep your resume tailored for AI vs Embedded roles, and reach out warmly to engineers whose work genuinely interests you.`
+    );
+  } else if (mode === 'project_dev' || /project|hackathon|workshop|build/i.test(lower)) {
+    lines.push(
+      `To move faster on **projects & hackathons**, lock in one clear user problem first, break it into 2–3 small milestones, and finish an end-to-end working demo early.`
     );
   } else {
-    summaryBullets.push(`- **Projects:** No projects saved yet in Innovation Lab.`);
-  }
-
-  if (ctx.goals.length > 0) {
-    summaryBullets.push(
-      `- **Active Goals:** ${
-        ctx.goals
-          .filter((g) => g.status === 'active')
-          .slice(0, 3)
-          .map((g) => `${g.title} (${g.progress}%)`)
-          .join(', ') || 'No active goals'
-      }`
+    lines.push(
+      `Take it one step at a time—consistent 30–45 minute hands-on blocks beat long unfocused sessions. Tell me what you want to work on next and I can schedule it or help walk through the concepts with you!`
     );
   }
 
-  lines.push(summaryBullets.join('\n'));
-  lines.push('');
-
-  if (mode === 'ai_learning' || lower.includes('rag') || lower.includes('llm') || lower.includes('learn')) {
-    lines.push(`### Practical AI Learning Guidance`);
-    if (ctx.courses.length === 0) {
-      lines.push(
-        `1. Start in **AI Learning Academy** by logging any courses you have already taken or are currently studying.\n2. Pair every concept (Transformers -> Embeddings -> Vector Search -> RAG -> Tool-Calling Agents) with one small Python script.\n3. Log 30–60 minute focused sessions in Learning Logs with a confidence rating (1–5).`
-      );
-    } else {
-      lines.push(
-        `1. Focus first on advancing your active courses (${
-          ctx.courses
-            .filter((c) => c.status !== 'completed')
-            .slice(0, 2)
-            .map((c) => c.title)
-            .join(', ') || 'your next module'
-        }) by marking concrete lessons and recording practical exercises.\n2. Write concise implementation notes after each lesson—teaching a concept in your own words is direct preparation for your student AI workshops.`
-      );
-    }
-  } else if (
-    mode === 'ece_technical' ||
-    lower.includes('vlsi') ||
-    lower.includes('esp32') ||
-    lower.includes('pcb') ||
-    lower.includes('verilog')
-  ) {
-    lines.push(`### AI + ECE Integration Guidance`);
-    const eceSkills = ctx.skills.filter((s) => s.domain === 'ece');
-    if (eceSkills.length === 0) {
-      lines.push(
-        `1. Open **AI + ECE Integration Lab** and add skills you already know (Digital Electronics, Embedded C, KiCad, Verilog) with your honest current proficiency.\n2. Pick one bridge track first—**TinyML on ESP32** or **RTL/Verilog verification**—and pair it with a small mini-project in Wokwi, LTspice, or a Verilog simulator.`
-      );
-    } else {
-      lines.push(
-        `1. Prioritize closing the gaps you flagged in ECE: ${
-          eceSkills
-            .filter((s) => s.proficiency < 60)
-            .slice(0, 3)
-            .map((s) => `${s.name} (${s.proficiency}%)`)
-            .join(', ') || 'refine your advanced simulation & verification exercises'
-        }.\n2. Connect each ECE module to an AI workflow—for instance, quantized sensor anomaly detection on ESP32, or LLM-assisted SystemVerilog testbench generation.`
-      );
-    }
-  } else if (mode === 'project_dev' || lower.includes('project') || lower.includes('hackathon') || lower.includes('workshop')) {
-    lines.push(`### Project, Hackathon & Workshop Execution`);
-    lines.push(
-      `1. Define a crystal-clear **Problem Statement** before choosing tools—judges evaluate real-world utility and working prototypes over buzzwords.\n2. Break your active work into verifiable milestones in **Innovation & Project Lab**.\n3. Tell me what you're working on right now and I can update your project progress or schedule your next tasks automatically.`
-    );
-  } else if (
-    mode === 'career_industry' ||
-    lower.includes('intern') ||
-    lower.includes('resume') ||
-    lower.includes('linkedin') ||
-    lower.includes('interview')
-  ) {
-    lines.push(`### Career, Internship & Networking Strategy`);
-    lines.push(
-      `1. Tailor your resume version per domain (AI Engineering vs Embedded AI vs VLSI/Hardware) and track every application in **Career & Internship Tracker**.\n2. In **Networking**, focus on genuine curiosity—reference a specific engineering problem, article, or project when reaching out to founders, engineers, or faculty.\n3. Use your real shipped prototypes and workshop leadership as concrete proof of initiative during interviews.`
-    );
-  } else {
-    lines.push(`### Accountability & Review Next Steps`);
-    lines.push(
-      `1. Look at your last recorded daily reviews (${ctx.recentReviews.length} logged recently) and identify one recurring bottleneck.\n2. Keep goals flexible around college exams, permissions, and hackathon calendars.\n3. Before ending today, log 5 minutes in **Daily Review** capturing what you learned, practised, and tomorrow's top 2 priorities.`
-    );
-  }
-
-  lines.push(`\n_What are you working on right now or planning next? Tell me and I'll update your workspace or help you plan it._`);
   return lines.join('\n');
 }
 

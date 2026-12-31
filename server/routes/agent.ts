@@ -88,10 +88,12 @@ router.get('/history', async (req: AuthenticatedRequest, res, next) => {
     const messages = (
       await dbAll<any>(
         `SELECT id, role, content, actions_json, provider_used, created_at
-         FROM mentor_messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC LIMIT 60`,
+         FROM mentor_messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 60`,
         [convo.id, req.user!.id]
       )
-    ).map((m) => ({
+    )
+      .reverse()
+      .map((m) => ({
       ...m,
       actions: safeJsonArray(m.actions_json),
     }));
@@ -129,10 +131,12 @@ router.post('/chat', async (req: AuthenticatedRequest, res, next) => {
       convo = await dbGet<any>(`SELECT * FROM mentor_conversations WHERE id = ?`, [convoId]);
     }
 
-    const history = await dbAll<{ role: 'user' | 'assistant'; content: string }>(
-      `SELECT role, content FROM mentor_messages WHERE conversation_id = ? ORDER BY created_at ASC LIMIT 14`,
-      [convo.id]
-    );
+    const history = (
+      await dbAll<{ role: 'user' | 'assistant'; content: string }>(
+        `SELECT role, content FROM mentor_messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 14`,
+        [convo.id]
+      )
+    ).reverse();
 
     const userTextToStore = message || `Confirmed: ${confirmedAction.tool}`;
     const userMsgId = generateId();

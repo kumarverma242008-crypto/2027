@@ -485,6 +485,14 @@ async function runLocalBilingualEngine(
   const lower = normalized.normalizedLower;
   const isTeluguTone = normalized.isTeluguOrMixed;
 
+  const strippedPolite = rawMessage
+    .replace(
+      /^(?:(?:hey|hi|hello)\s+)?(?:nexus(?:\s+ai)?[,\s]+)?(?:can\s+you\s+(?:please\s+)?|could\s+you\s+(?:please\s+)?|would\s+you\s+(?:please\s+)?|will\s+you\s+(?:please\s+)?|please\s+|i\s+want\s+(?:you\s+)?to\s+|i'd\s+like\s+to\s+|help\s+me\s+(?:to\s+)?)+/i,
+      ''
+    )
+    .replace(/[?!.]+$/g, '')
+    .trim();
+
   // 1. Direct Dashboard Navigation Command (Test 4)
   if (normalized.requestedRoute) {
     const exec = await executeAgentTool(userId, 'navigate_to_dashboard', normalized.requestedRoute);
@@ -493,14 +501,50 @@ async function runLocalBilingualEngine(
     return {
       reply: isTeluguTone
         ? `Sure! **${normalized.requestedRoute.label}** open chestunnanu.`
-        : `Opening **${normalized.requestedRoute.label}** now.`,
+        : `Right away! Opening **${normalized.requestedRoute.label}** for you.`,
       actions,
       navigationRoute,
     };
   }
 
+  // 1b. Multi-Turn Slot Filling: resolve follow-up replies when NEXUS AI previously asked for a task or project name
+  const lastAssistantMsg = [...history].reverse().find((m) => m.role === 'assistant')?.content || '';
+  const isCancelOrNewQuestion =
+    /^(?:no|cancel|never\s*mind|skip|what|how|which|who|why|when|where|hi|hello)\b/i.test(strippedPolite) ||
+    /\?$/.test(rawMessage.trim());
+
+  if (!isCancelOrNewQuestion && strippedPolite.length >= 2) {
+    if (/what task would you like me to put down for (tomorrow|today)|repati \(tomorrow\) schedule lo ee task add cheyali|ivala schedule lo ee task add cheyali/i.test(lastAssistantMsg)) {
+      const slotWhen = /repati|tomorrow/i.test(lastAssistantMsg) ? 'tomorrow' : 'today';
+      const titleClean = strippedPolite.replace(/^(?:add|schedule|put|its|it's|task\s*:?)\s+/i, '').trim();
+      if (titleClean.length >= 2) {
+        const exec = await executeAgentTool(userId, 'create_task', { title: titleClean, when: slotWhen });
+        if (exec.action) actions.push(exec.action);
+        const dateLabel = slotWhen === 'tomorrow' ? `tomorrow (${tomorrowIso()})` : `today (${todayIso()})`;
+        return {
+          reply: isTeluguTone
+            ? `Done! **${titleClean}** ni mee ${slotWhen === 'tomorrow' ? 'repati' : 'ivala'} schedule (${dateLabel}) lo add chesanu. Inka emaina add cheyalante cheppandi!`
+            : `Got it! I've added **${titleClean}** to your schedule for **${dateLabel}**. Let me know if you'd like to break it into steps or add another task!`,
+          actions,
+        };
+      }
+    }
+
+    if (/what would you like to name your new project/i.test(lastAssistantMsg)) {
+      const projClean = strippedPolite.replace(/^(?:name\s+it|call\s+it|project\s*:?)\s+/i, '').trim();
+      if (projClean.length >= 2) {
+        const exec = await executeAgentTool(userId, 'create_project', { title: projClean, stage: 'idea' });
+        if (exec.action) actions.push(exec.action);
+        return {
+          reply: `Awesome! I've created your project **${projClean}** in the Innovation & Projects Lab. Whenever you're ready, tell me its technologies or milestones and I'll organize those too.`,
+          actions,
+        };
+      }
+    }
+  }
+
   // 2. Remember explicit personal memory instruction ("remember that I ...", "naa weakness ...", "gurthupettuko ...")
-  const rememberMatch = rawMessage.match(/(?:remember(?:\s+that)?|note\s+that|gurthupettuko|save\s+(?:to\s+)?memory)\s*:?\s*(.+)/i);
+  const rememberMatch = strippedPolite.match(/(?:remember(?:\s+that)?|note\s+that|gurthupettuko|save\s+(?:to\s+)?memory)\s*:?\s*(.+)/i);
   if (rememberMatch && rememberMatch[1].trim().length >= 5) {
     const exec = await executeAgentTool(userId, 'save_memory_fact', {
       category: 'profile',
@@ -509,7 +553,7 @@ async function runLocalBilingualEngine(
     });
     if (exec.action) actions.push(exec.action);
     return {
-      reply: `Saved to your persistent NEXUS memory: _"${rememberMatch[1].trim()}"_.`,
+      reply: `Got it — I've saved that to your persistent NEXUS memory: _"${rememberMatch[1].trim()}"_.`,
       actions,
     };
   }
@@ -526,7 +570,7 @@ async function runLocalBilingualEngine(
       };
     }
     return {
-      reply: 'You have no unfinished tasks scheduled for today.',
+      reply: 'You have no unfinished tasks scheduled for today—you are all caught up!',
       actions,
     };
   }
@@ -558,14 +602,14 @@ async function runLocalBilingualEngine(
     const pct = cExec.result.completion_pct ?? 25;
     return {
       reply: isTeluguTone
-        ? `Updated! **${courseName}** lo **${moduleLabel}** complete chesinattu record chesanu (Course progress: **${pct}%**, full course complete ani mark cheyaledu) mariyu ivala activity lo save chesanu.`
-        : `Updated **${courseName}** — recorded **${moduleLabel}** as completed (Course progress is now **${pct}%**, not marked 100% complete) and logged today's activity.`,
+        ? `Super! **${courseName}** lo **${moduleLabel}** complete chesinattu update chesanu (Course progress: **${pct}%**, full course complete ani mark cheyaledu) mariyu ivala activity lo save chesanu.`
+        : `Nice job! I updated **${courseName}** — marked **${moduleLabel}** completed (course progress is now **${pct}%**, not 100%) and logged your study session for today.`,
       actions,
     };
   }
 
-  // 5. Create Project
-  const projectMatch = rawMessage.match(
+  // 5. Create Project (supports polite phrasings too)
+  const projectMatch = strippedPolite.match(
     /(?:create|add|start|make|build)\s+(?:a\s+)?(?:new\s+)?project\s*(?:called|named|titled|:)?\s*["']?([^"'\n.;]+)["']?/i
   );
   if (projectMatch) {
@@ -573,55 +617,45 @@ async function runLocalBilingualEngine(
       .replace(/\s+(?:and\s+)?publish\s+it.*$/i, '')
       .replace(/\s+(?:with|using)\s+.*$/i, '')
       .trim();
-    if (rawTitle.length >= 2) {
-      const isPublic = /\bpublish\b|\bpublic\b/i.test(rawMessage);
-      const tags: string[] = [];
-      if (/\bai\b|tinyml|rag|llm|ml/i.test(rawMessage)) tags.push('AI');
-      if (/esp32|arduino|embedded|sensor|iot/i.test(rawMessage)) tags.push('Embedded Systems');
-      if (/vlsi|verilog|rtl/i.test(rawMessage)) tags.push('VLSI');
-      if (/pcb|kicad/i.test(rawMessage)) tags.push('PCB');
-      if (tags.length === 0) tags.push('Interdisciplinary');
-
-      const exec = await executeAgentTool(userId, 'create_project', {
-        title: rawTitle,
-        description: rawMessage,
-        tags,
-        stage: 'idea',
-        is_public: isPublic,
-      });
-      if (exec.action) actions.push(exec.action);
+    if (/^(?:for\s+me|in\s+nexus|please|here)?$/i.test(rawTitle) || rawTitle.length < 2) {
+      return {
+        reply: `Sure! What would you like to name your new project? (You can also mention the tech stack or whether to publish it to your public portfolio.)`,
+        actions: [],
+      };
     }
-  }
+    const isPublic = /\bpublish\b|\bpublic\b/i.test(rawMessage);
+    const tags: string[] = [];
+    if (/\bai\b|tinyml|rag|llm|ml/i.test(rawMessage)) tags.push('AI');
+    if (/esp32|arduino|embedded|sensor|iot/i.test(rawMessage)) tags.push('Embedded Systems');
+    if (/vlsi|verilog|rtl/i.test(rawMessage)) tags.push('VLSI');
+    if (/pcb|kicad/i.test(rawMessage)) tags.push('PCB');
+    if (tags.length === 0) tags.push('Interdisciplinary');
 
-  // 6. Add Task to Tomorrow / Today ("Add PCB design revision to tomorrow" / "Schedule my daily tasks: ...")
-  const singleAddTomorrow = rawMessage.match(
-    /(?:add|schedule|plan|create)\s+(?:task\s+)?["']?([^"'\n]+?)["']?\s+(?:to|for|on)\s+(tomorrow|today|repu|repati|ivala|eroju)(?:\s+schedule)?\.?$/i
-  );
-  if (singleAddTomorrow && !projectMatch) {
-    const taskTitle = singleAddTomorrow[1].replace(/\s+(?:task|revision)$/i, (m) => m).trim();
-    const whenRaw = singleAddTomorrow[2].toLowerCase();
-    const when = whenRaw === 'tomorrow' || whenRaw === 'repu' || whenRaw === 'repati' ? 'tomorrow' : 'today';
-    const exec = await executeAgentTool(userId, 'create_task', { title: taskTitle, when });
+    const exec = await executeAgentTool(userId, 'create_project', {
+      title: rawTitle,
+      description: rawMessage,
+      tags,
+      stage: 'idea',
+      is_public: isPublic,
+    });
     if (exec.action) actions.push(exec.action);
-    return {
-      reply: isTeluguTone
-        ? `Done! **${taskTitle}** ni ${when === 'tomorrow' ? 'repati (tomorrow)' : 'ivala'} schedule lo add chesanu.`
-        : `Scheduled **${taskTitle}** for **${when === 'tomorrow' ? `tomorrow (${tomorrowIso()})` : `today (${todayIso()})`}**.`,
-      actions,
-    };
   }
 
+  // 6. Natural Task Scheduling (handles single, multi-item, polite, and slot-prompt requests for Today/Tomorrow)
   const multiTaskTrigger =
-    /(?:schedule|add|create|plan)\s+(?:my\s+)?(?:daily\s+)?tasks?(?:\s+for\s+(today|tomorrow))?\s*[:\-]\s*([\s\S]+)/i.exec(
-      normalized.normalizedLower.includes('tasks') ? rawMessage : ''
+    /(?:schedule|add|create|plan|put)\s+(?:my\s+)?(?:daily\s+)?tasks?(?:\s+(?:to|for|in)\s+(?:my\s+)?(?:schedule\s+(?:for\s+)?)?(today|tomorrow))?\s*[:\-]\s*([\s\S]+)/i.exec(
+      strippedPolite
     ) ||
-    /(?:schedule|add|create|plan)\s+(?:my\s+)?(?:daily\s+)?tasks?(?:\s+for\s+(today|tomorrow))?\s*[:\-]\s*([\s\S]+)/i.exec(rawMessage);
-  if (multiTaskTrigger) {
-    const when = multiTaskTrigger[1]?.toLowerCase() === 'tomorrow' ? 'tomorrow' : 'today';
-    const rawList = multiTaskTrigger[2]
+    /(?:tomorrow(?:'s)?\s+(?:work|schedule|tasks?|plan)|today(?:'s)?\s+(?:work|schedule|tasks?|plan))\s*[:\-]\s*([\s\S]+)/i.exec(
+      strippedPolite
+    );
+  if (multiTaskTrigger && !projectMatch) {
+    const rawWhen = multiTaskTrigger[1]?.toLowerCase() || (/\btomorrow\b|\brepu\b|\brepati\b/i.test(multiTaskTrigger[0]) ? 'tomorrow' : 'today');
+    const when = rawWhen === 'tomorrow' ? 'tomorrow' : 'today';
+    const rawList = (multiTaskTrigger[2] || multiTaskTrigger[1])
       .split(/\n|,|\band\b|;/i)
       .map((s) => s.replace(/^[\d.\-*•\s]+/, '').trim())
-      .filter((s) => s.length >= 3 && s.length <= 140);
+      .filter((s) => s.length >= 2 && s.length <= 140);
     if (rawList.length > 0) {
       const exec = await executeAgentTool(userId, 'create_task', {
         when,
@@ -631,13 +665,87 @@ async function runLocalBilingualEngine(
     }
   }
 
-  // 7. Natural Daily Learning / Multi-Clause Activity Logging (Tests 1, 2, 8)
-  // Handles English & Telugu/Tenglish clauses like:
-  // "Today I learned Python for 30 minutes."
-  // "Nenu ivala AI agents gurinchi nerchukunnanu."
-  // "Today I studied machine learning for 45 minutes, revised Python for 20 minutes and completed two coding problems."
-  const isQuestion = /\?$|^(?:what|how|which|who|why|when|where|show|am\s+i|is\s+there|tell\s+me)\b/i.test(lower);
-  if (!isQuestion && !projectMatch && actions.length === 0) {
+  const looksLikeTaskAction =
+    !/^(?:what|how|which|who|why|when|where|show|am\s+i|is\s+there|are\s+there|list|tell\s+me|did\s+i)\b/i.test(
+      strippedPolite
+    ) &&
+    (/\b(?:add|create|put|plan|set|remind)\b/i.test(strippedPolite) ||
+      /^schedule\b/i.test(strippedPolite) ||
+      /\bschedule\s+(?:a|my|the|chey|cheyi)\b/i.test(strippedPolite));
+
+  const singleTaskNaturalMatch =
+    !projectMatch &&
+    actions.length === 0 &&
+    looksLikeTaskAction &&
+    /\b(?:tomorrow|today|repu|repati|ivala|eroju|schedule|task)\b/i.test(strippedPolite);
+
+  if (singleTaskNaturalMatch) {
+    const isTomorrowTarget = /\b(tomorrow(?:'s)?|repu|repati|నెక్స్ట్ డే|రేపు|రేపటి)\b/i.test(strippedPolite);
+    const when: 'today' | 'tomorrow' = isTomorrowTarget ? 'tomorrow' : 'today';
+
+    // Try extracting task title cleanly from either "add <title> to tomorrow's schedule" or "add a task for tomorrow: <title>"
+    const colonSplit = strippedPolite.match(/[:\-]\s*(.+)$/);
+    let candidateTitle = colonSplit ? colonSplit[1] : strippedPolite;
+
+    if (!colonSplit) {
+      candidateTitle = candidateTitle
+        .replace(/^(?:add|schedule|plan|create|put|set)\s+(?:(?:a|new|one)\s+)?(?:task\s+(?:in|to|on|for)\s+(?:my\s+)?(?:schedule\s+)?)?/i, '')
+        .replace(/\b(?:in|to|for|on)\s+(?:my\s+)?(?:daily\s+)?(?:schedule|plan|list)(?:\s+(?:for|of)\s+(?:tomorrow(?:'s)?|today(?:'s)?)(?:\s+work)?)?/gi, ' ')
+        .replace(/\b(?:in|to|for|on)\s+(?:my\s+)?(?:tomorrow(?:'s)?|today(?:'s)?|repati|repu|ivala|eroju)(?:\s+(?:work|schedule|tasks?|plan))?/gi, ' ')
+        .replace(/\b(?:a\s+)?(?:task|work)\b/gi, (match, offset, full) => {
+          // Only drop standalone filler "a task" / "task" / "work" when not part of something meaningful like "framework" or "homework"
+          const prev = offset > 0 ? full[offset - 1] : ' ';
+          const next = full[offset + match.length] || ' ';
+          return /\s/.test(prev) && /\s/.test(next) ? ' ' : match;
+        })
+        .replace(/\s+(?:add\s+chey|add\s+cheyi|schedule\s+chey|pettu|called|named)\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    } else {
+      candidateTitle = candidateTitle.replace(/\s+/g, ' ').trim();
+    }
+
+    if (candidateTitle.length >= 2) {
+      const exec = await executeAgentTool(userId, 'create_task', { title: candidateTitle, when });
+      if (exec.action) actions.push(exec.action);
+      const dateStr = when === 'tomorrow' ? `tomorrow (${tomorrowIso()})` : `today (${todayIso()})`;
+      return {
+        reply: isTeluguTone
+          ? `Done! **${candidateTitle}** ni mee ${when === 'tomorrow' ? 'repati' : 'ivala'} schedule (${dateStr}) lo add chesanu. Inka emaina add cheyala?`
+          : exec.result?.duplicatePrevented
+          ? `**${candidateTitle}** is already in your schedule for **${dateStr}**. Would you like to add a different task or adjust its priority?`
+          : `Done! I've added **${candidateTitle}** to your schedule for **${dateStr}**. Would you like to add another task or plan time for it?`,
+        actions,
+      };
+    }
+
+    // Intent to add a task for tomorrow/today is clear, but the user hasn't told us *what* task yet!
+    return {
+      reply: isTeluguTone
+        ? `Tappakunda! ${when === 'tomorrow' ? 'Repati (tomorrow)' : 'Ivala'} schedule lo ee task add cheyali? Task peru cheppandi, ventane save chestanu.`
+        : `Of course! I'd be happy to add that to your ${when === 'tomorrow' ? "tomorrow's schedule" : "today's schedule"}. What task would you like me to put down for ${when}?`,
+      actions: [],
+    };
+  }
+
+  // 7. Complete Task first if user explicitly says "mark <task> completed/done" or completes a matching pending task
+  const explicitMarkTask = strippedPolite.match(
+    /(?:mark|complete|finished|finish)\s+(?:the\s+)?(?:task\s+)?(?:my\s+)?["']?([^"'\n.;]+?)(?:\s+as\s+(?:completed|done))["']?$/i
+  ) || strippedPolite.match(/^(?:mark|complete|finish)\s+(?:task\s+)?(?:my\s+)?["']?([^"'\n.;]+?)["']?$/i);
+  if (explicitMarkTask && actions.length === 0 && !projectMatch && !/\bmodule\b/i.test(strippedPolite) && !/\b\d+\s*(?:min|minutes|hrs?|hours?)\b/i.test(strippedPolite)) {
+    const candidate = explicitMarkTask[1].replace(/\b(task|as|completed|done)\b/gi, '').trim();
+    if (candidate.length >= 2) {
+      const exec = await executeAgentTool(userId, 'complete_task', { title: candidate });
+      if (exec.action) actions.push(exec.action);
+    }
+  }
+
+  // 8. Natural Daily Learning / Multi-Clause Activity Logging (Tests 1, 2, 8)
+  const isInfoQuestion =
+    /^(?:what|how|which|who|why|when|where|show|am\s+i|is\s+there|are\s+there|tell\s+me|explain|do\s+you\s+know|did\s+i)\b/i.test(
+      lower
+    );
+  if (!isInfoQuestion && !projectMatch && actions.length === 0) {
     const clauses = rawMessage
       .replace(/\b(?:today|yesterday|tomorrow|ivala|ivaala|eroju|nenu|neenu)\b/gi, ' ')
       .split(/,|\band\b|;/i)
@@ -704,22 +812,12 @@ async function runLocalBilingualEngine(
     }
   }
 
-  // 8. Complete Task ("Mark my Verilog revision as completed")
-  const completeMatch = rawMessage.match(/(?:complete|finished|finish|mark)\s+(?:my\s+)?["']?([^"'\n.;]+?)(?:\s+as\s+(?:completed|done))?["']?$/i);
-  if (completeMatch && actions.length === 0 && !projectMatch && !/\bmodule\b/i.test(rawMessage)) {
-    const candidate = completeMatch[1].replace(/\b(task|completed|done)\b/gi, '').trim();
-    if (candidate.length >= 2) {
-      const exec = await executeAgentTool(userId, 'complete_task', { title: candidate });
-      if (exec.action) actions.push(exec.action);
-    }
-  }
-
   if (actions.length > 0) {
     const summaryList = actions.map((a) => `- **${a.label}** — ${a.detail}`).join('\n');
     return {
       reply: isTeluguTone
-        ? `Done! Mee NEXUS workspace lo update chesanu:\n\n${summaryList}`
-        : `Updated your NEXUS workspace:\n\n${summaryList}`,
+        ? `Chala bagundi! Mee NEXUS workspace lo update chesanu:\n\n${summaryList}\n\nInka emaina add cheyalanna, ledha plan cheyalanna cheppandi!`
+        : `Awesome, I've taken care of that in your NEXUS workspace:\n\n${summaryList}\n\nLet me know if you want to plan the next step or explore how this fits into your goals!`,
       actions,
       navigationRoute,
       requiresConfirmation,

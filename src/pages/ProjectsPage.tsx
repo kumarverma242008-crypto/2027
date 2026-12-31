@@ -78,6 +78,9 @@ export function ProjectsPage() {
 
   useEffect(() => {
     load();
+    const onUpdated = () => void load();
+    window.addEventListener('nexus:data-updated', onUpdated);
+    return () => window.removeEventListener('nexus:data-updated', onUpdated);
   }, [load]);
 
   const openNew = () => {
