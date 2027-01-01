@@ -196,7 +196,43 @@ export async function generateMentorReply(params: {
         }
       }
     } catch (err) {
-      console.error('Gemini API call failed, falling back to local context engine:', err);
+      console.error('Gemini API call failed, trying Vercel AI Gateway / local context engine:', err);
+    }
+  }
+
+  const gatewayKey = (process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN)?.trim();
+  if (gatewayKey) {
+    try {
+      const gwModel = process.env.AI_GATEWAY_MODEL?.trim() || 'google/gemini-2.5-flash';
+      const gwRes = await fetch('https://ai-gateway.vercel.sh/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${gatewayKey}`,
+        },
+        body: JSON.stringify({
+          model: gwModel,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            ...params.history.slice(-12).map((m) => ({
+              role: m.role,
+              content: m.content,
+            })),
+            { role: 'user', content: params.userMessage },
+          ],
+          temperature: 0.6,
+          max_tokens: 1400,
+        }),
+      });
+      if (gwRes.ok) {
+        const gwData = (await gwRes.json()) as any;
+        const text = gwData?.choices?.[0]?.message?.content;
+        if (text && typeof text === 'string') {
+          return { reply: text.trim(), providerUsed: `ai-gateway:${gwModel}`, context };
+        }
+      }
+    } catch (err) {
+      console.error('Vercel AI Gateway mentor call failed, using local context engine:', err);
     }
   }
 

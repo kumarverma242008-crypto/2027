@@ -48,7 +48,7 @@ router.get('/hub', async (req: AuthenticatedRequest, res, next) => {
     const recentActions = recentMsgs.flatMap((m) => safeJsonArray(m.actions_json)).slice(0, 8);
 
     res.json({
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.AI_GATEWAY_API_KEY?.trim()),
       preferredLanguage: profile?.preferred_language || 'auto',
       proactiveSuggestionsEnabled: profile?.proactive_suggestions_enabled !== 0,
       dailyFocus: profile?.daily_focus || '',

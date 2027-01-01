@@ -299,6 +299,21 @@ const GEMINI_TOOL_DECLARATIONS = [
   },
 ];
 
+function toOpenAiSchema(param: any): any {
+  if (!param || typeof param !== 'object') return param;
+  const copy: any = { ...param };
+  if (typeof copy.type === 'string') copy.type = copy.type.toLowerCase();
+  if (copy.properties) {
+    const nextProps: Record<string, any> = {};
+    for (const [k, v] of Object.entries(copy.properties)) {
+      nextProps[k] = toOpenAiSchema(v);
+    }
+    copy.properties = nextProps;
+  }
+  if (copy.items) copy.items = toOpenAiSchema(copy.items);
+  return copy;
+}
+
 export async function runAgentTurn(params: {
   userId: string;
   mode: MentorMode;
@@ -354,35 +369,35 @@ export async function runAgentTurn(params: {
     };
   }
 
+  const langDirective =
+    normalized.language === 'te'
+      ? 'Respond in clear, natural Telugu (preserving technical terms like Python, AI Agents, VLSI, PCB, Embedded Systems in English).'
+      : normalized.language === 'te-en'
+      ? 'Respond naturally in conversational Telugu-English mixed language (or crisp English if clearer), keeping technical terms intact and matching the user tone.'
+      : 'Respond in crisp, natural, JARVIS-inspired professional English.';
+
+  const systemPrompt = [
+    `You are NEXUS AI — Personal AI Assistant, Learning Mentor, Career Assistant, and Productivity Manager inside NEXUS 2027 (inspired by JARVIS: calm, intelligent, natural, never robotic or repetitive).`,
+    `Active Mentor Mode: ${modeMeta.label} — ${modeMeta.focusPrompt}`,
+    `Today: ${todayIso()} | Tomorrow: ${tomorrowIso()}`,
+    `LANGUAGE RULE: ${langDirective}`,
+    `SECURITY & HONESTY RULES:`,
+    `- Only state facts present in tool outputs or RETRIEVED PERSISTENT MEMORY below. Never invent numbers, activities, or completion status.`,
+    `- Do NOT call database mutation tools for general knowledge questions.`,
+    `- Never mark an entire course 100% complete when only one module was finished.`,
+    `- If the user gives an ambiguous instruction, ask one brief clarifying question instead of guessing.`,
+    `- For navigation requests ("Open my ECE dashboard", "Show my career progress", etc.), call navigate_to_dashboard with the exact route.`,
+    `- Do not add generic motivational fluff after every instruction.`,
+    ``,
+    `RETRIEVED PERSISTENT MEMORY:`,
+    JSON.stringify(memoryBundle, null, 2),
+  ].join('\n');
+
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
     try {
       const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
-
-      const langDirective =
-        normalized.language === 'te'
-          ? 'Respond in clear, natural Telugu (preserving technical terms like Python, AI Agents, VLSI, PCB, Embedded Systems in English).'
-          : normalized.language === 'te-en'
-          ? 'Respond naturally in conversational Telugu-English mixed language (or crisp English if clearer), keeping technical terms intact and matching the user tone.'
-          : 'Respond in crisp, natural, JARVIS-inspired professional English.';
-
-      const systemPrompt = [
-        `You are NEXUS AI — Personal AI Assistant, Learning Mentor, Career Assistant, and Productivity Manager inside NEXUS 2027 (inspired by JARVIS: calm, intelligent, natural, never robotic or repetitive).`,
-        `Active Mentor Mode: ${modeMeta.label} — ${modeMeta.focusPrompt}`,
-        `Today: ${todayIso()} | Tomorrow: ${tomorrowIso()}`,
-        `LANGUAGE RULE: ${langDirective}`,
-        `SECURITY & HONESTY RULES:`,
-        `- Only state facts present in tool outputs or RETRIEVED PERSISTENT MEMORY below. Never invent numbers, activities, or completion status.`,
-        `- Do NOT call database mutation tools for general knowledge questions.`,
-        `- Never mark an entire course 100% complete when only one module was finished.`,
-        `- If the user gives an ambiguous instruction, ask one brief clarifying question instead of guessing.`,
-        `- For navigation requests ("Open my ECE dashboard", "Show my career progress", etc.), call navigate_to_dashboard with the exact route.`,
-        `- Do not add generic motivational fluff after every instruction.`,
-        ``,
-        `RETRIEVED PERSISTENT MEMORY:`,
-        JSON.stringify(memoryBundle, null, 2),
-      ].join('\n');
 
       const contents: any[] = [
         ...params.history.slice(-12).map((m) => ({
@@ -449,7 +464,89 @@ export async function runAgentTurn(params: {
         contents.push({ role: 'user', parts: fnResponses });
       }
     } catch (err) {
-      console.error('Gemini NEXUS AI failed, using local bilingual engine:', err);
+      console.error('Gemini NEXUS AI failed, trying Vercel AI Gateway / local bilingual engine:', err);
+    }
+  }
+
+  const gatewayKey = (process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN)?.trim();
+  if (gatewayKey) {
+    try {
+      const gwModel = process.env.AI_GATEWAY_MODEL?.trim() || 'google/gemini-2.5-flash';
+      const gwTools = GEMINI_TOOL_DECLARATIONS.map((t) => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: toOpenAiSchema(t.parameters),
+        },
+      }));
+      const gwMessages: any[] = [
+        { role: 'system', content: systemPrompt },
+        ...params.history.slice(-12).map((m) => ({ role: m.role, content: m.content })),
+        { role: 'user', content: cleanMessage },
+      ];
+
+      for (let step = 0; step < 5; step++) {
+        const res = await fetch('https://ai-gateway.vercel.sh/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${gatewayKey}`,
+          },
+          body: JSON.stringify({
+            model: gwModel,
+            messages: gwMessages,
+            tools: gwTools,
+            temperature: 0.4,
+            max_tokens: 1400,
+          }),
+        });
+
+        if (!res.ok) break;
+        const data = (await res.json()) as any;
+        const choice = data?.choices?.[0]?.message;
+        const toolCalls = Array.isArray(choice?.tool_calls) ? choice.tool_calls : [];
+
+        if (toolCalls.length === 0) {
+          const text = typeof choice?.content === 'string' ? choice.content.trim() : '';
+          if (text) {
+            return {
+              reply: text,
+              language: normalized.language,
+              actions,
+              navigationRoute,
+              requiresConfirmation,
+              proactiveSuggestions,
+              memoryUsed,
+              providerUsed: `ai-gateway:${gwModel}`,
+              context: memoryBundle.profileMemory,
+            };
+          }
+          break;
+        }
+
+        gwMessages.push(choice);
+        for (const tc of toolCalls) {
+          const callName = tc?.function?.name || '';
+          let callArgs: Record<string, any> = {};
+          try {
+            callArgs = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+          } catch {
+            callArgs = {};
+          }
+          const exec = await executeAgentTool(params.userId, callName, callArgs);
+          if (exec.action) actions.push(exec.action);
+          if (exec.navigationRoute) navigationRoute = exec.navigationRoute;
+          if (exec.requiresConfirmation) requiresConfirmation = exec.requiresConfirmation;
+          gwMessages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: JSON.stringify(exec.result),
+          });
+        }
+      }
+    } catch (err) {
+      console.error('Vercel AI Gateway NEXUS AI failed, using local bilingual engine:', err);
     }
   }
 
