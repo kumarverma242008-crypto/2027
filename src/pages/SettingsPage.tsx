@@ -162,8 +162,8 @@ export function SettingsPage() {
         evening_digest_enabled: form.evening_digest_enabled,
       });
       const res = await api.post<any>('/api/digests/send-test', { type });
-      if (res.status === 'sent') {
-        setMessage(`${type === 'morning' ? '8:00 AM Morning Brief' : '8:00 PM Evening Analysis'} sent to ${res.recipient}.`);
+      if (res.status === 'sent' || res.status === 'accepted') {
+        setMessage(`${type === 'morning' ? '8:00 AM Morning Brief' : '8:00 PM Evening Analysis'} accepted for delivery to ${res.recipient}.`);
       } else {
         setMessage(
           res.errorMessage ||

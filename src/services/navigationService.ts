@@ -13,6 +13,7 @@ export const VALID_NEXUS_ROUTES: Record<string, string> = {
   '/reviews': 'Daily / Weekly / Monthly Reviews',
   '/analytics': 'Growth Analytics',
   '/mentor': 'NEXUS AI Mentor',
+  '/emails': 'Email Studio & Automation',
   '/settings': 'Profile & Settings',
 };
 

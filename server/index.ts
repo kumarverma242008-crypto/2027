@@ -16,6 +16,7 @@ import mentorRoutes from './routes/mentor.js';
 import profileRoutes, { publicProfileRouter } from './routes/profile.js';
 import digestRoutes from './routes/digests.js';
 import agentRoutes from './routes/agent.js';
+import emailRoutes from './routes/emails.js';
 
 function getAllowedOrigins(): Set<string> {
   const allowed = new Set<string>(['http://localhost:5173', 'http://localhost:3001', 'http://127.0.0.1:5173', 'http://127.0.0.1:3001']);
@@ -138,6 +139,7 @@ export function createApp() {
   app.use('/api/agent', createRateLimiter('agent', 60), agentRoutes);
   app.use('/api/profile', profileRoutes);
   app.use('/api/digests', digestRoutes);
+  app.use('/api/emails', createRateLimiter('emails', 50), emailRoutes);
   app.use('/api/public', publicProfileRouter);
 
   // Serve built frontend in production

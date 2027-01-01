@@ -19,6 +19,7 @@ import { ReviewsPage } from './pages/ReviewsPage';
 import { GoalsPage } from './pages/GoalsPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { EmailsPage } from './pages/EmailsPage';
 import { NexusAiPage } from './pages/NexusAiPage';
 import { PublicProfilePage } from './pages/PublicProfilePage';
 import { SkeletonBlock } from './components/ui/Primitives';
@@ -92,6 +93,7 @@ function ProtectedRoutes() {
         <Route path="/reviews" element={<ReviewsPage />} />
         <Route path="/goals" element={<GoalsPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
+        <Route path="/emails" element={<EmailsPage />} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

@@ -175,6 +175,11 @@ const ROUTE_MAPPINGS: { patterns: RegExp[]; route: string; label: string }[] = [
     label: 'Growth Analytics',
   },
   {
+    patterns: [/\b(email\s*studio|email\s*automation|emails?\s*page|ai\s*email|drafts?\s*(?:and|&)?\s*emails?)\b/i],
+    route: '/emails',
+    label: 'Email Studio & Automation',
+  },
+  {
     patterns: [/\b(settings|profile\s*settings|my\s*settings|account\s*settings)\b/i],
     route: '/settings',
     label: 'Profile & Settings',

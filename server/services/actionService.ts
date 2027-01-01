@@ -64,6 +64,7 @@ const VALID_ROUTE_SET = new Set([
   '/analytics',
   '/settings',
   '/mentor',
+  '/emails',
   '/nexus-ai',
 ]);
 

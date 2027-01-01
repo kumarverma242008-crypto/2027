@@ -15,6 +15,7 @@ import {
   Target,
   BarChart3,
   Settings,
+  Mail,
   Search,
   Bell,
   Sun,
@@ -67,6 +68,7 @@ const NAV_GROUPS = [
     label: 'Intelligence',
     items: [
       { to: '/analytics', label: 'Growth Analytics', icon: BarChart3 },
+      { to: '/emails', label: 'Email Studio & Automation', icon: Mail },
       { to: '/settings', label: 'Profile & Settings', icon: Settings },
     ],
   },

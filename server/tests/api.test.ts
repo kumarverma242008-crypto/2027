@@ -12,6 +12,7 @@ import { createApp } from '../index.js';
 import { closeDb, ensureDbReady, normalizePgConnectionString } from '../db/database.js';
 import { resolveResendApiKey } from '../services/dailyDigest.js';
 import { resolveFreeGeminiKey, resolveFreeGroqKey } from '../services/aiMentor.js';
+import { processDueScheduledEmails } from '../services/emailAutomationService.js';
 
 async function runTests() {
   await ensureDbReady();
@@ -670,7 +671,224 @@ async function runTests() {
       delete process.env.key;
     }
 
-    console.log('ALL NEXUS 2027 API & AI UPGRADE INTEGRATION TESTS PASSED (42/42 assertions)');
+    // --- INTELLIGENT EMAIL AUTOMATION & AI COMPOSER ACCEPTANCE TESTS (1-12) ---
+    // 1. Generate a professional follow-up email
+    const genFollowUp = await req('POST', '/api/emails/generate', {
+      instruction: 'Write a follow-up email regarding my application.',
+      style: 'follow_up',
+      action: 'generate',
+    });
+    assert.equal(genFollowUp.status, 200);
+    assert.ok(genFollowUp.data.subject && /follow/i.test(genFollowUp.data.body));
+
+    // 2. Generate internship HR joining clarification email
+    const genIntern = await req('POST', '/api/emails/generate', {
+      instruction: 'Write an email to my internship HR asking for clarification about the joining process.',
+      style: 'application_internship',
+      action: 'generate',
+    });
+    assert.equal(genIntern.status, 200);
+    assert.ok(/joining|onboarding/i.test(genIntern.data.body));
+    assert.ok(Array.isArray(genIntern.data.missingFields) && genIntern.data.missingFields.length > 0);
+
+    // 3. Generate college workshop permission email
+    const genWorkshop = await req('POST', '/api/emails/generate', {
+      instruction: 'Prepare a professional email requesting permission for a college workshop.',
+      style: 'request_permission',
+      action: 'generate',
+    });
+    assert.equal(genWorkshop.status, 200);
+    assert.ok(/permission/i.test(genWorkshop.data.subject) && /workshop/i.test(genWorkshop.data.body));
+
+    // 4. Edit & shorten AI-generated email + 5. Save email draft
+    const shortenedEmail = await req('POST', '/api/emails/generate', {
+      action: 'shorten',
+      style: 'corporate',
+      currentSubject: genWorkshop.data.subject,
+      currentBody: genWorkshop.data.body,
+    });
+    assert.equal(shortenedEmail.status, 200);
+    assert.ok(shortenedEmail.data.body.length < genWorkshop.data.body.length);
+
+    const savedDraft = await req('POST', '/api/emails/drafts', {
+      recipient_email: 'hod@college.edu',
+      subject: shortenedEmail.data.subject,
+      body_text: shortenedEmail.data.body,
+      style: 'academic',
+    });
+    assert.equal(savedDraft.status, 201);
+    const arjunDraftId = savedDraft.data.draft.id;
+
+    const editedDraft = await req('PATCH', `/api/emails/drafts/${arjunDraftId}`, {
+      subject: 'Updated: Request for Student AI Workshop Permission',
+    });
+    assert.equal(editedDraft.status, 200);
+    assert.ok(editedDraft.data.draft.subject.startsWith('Updated:'));
+
+    // Unapproved send must be rejected (Security Test)
+    const unapprovedSend = await req('POST', '/api/emails/send', {
+      recipientEmail: 'hr@example.com',
+      subject: 'Test Subject',
+      bodyText: 'Test Body',
+      approved: false,
+    });
+    assert.equal(unapprovedSend.status, 400);
+
+    // 6-11. Send, Schedule, Scheduled Delivery, Duplicate Prevention, Status Sync, Failure/Retry
+    const realFetch = globalThis.fetch;
+    process.env.RESEND_API_KEY = 're_test_mock_key_001';
+    let resendMockMode: 'ok' | 'delivered' | 'bounced' | 'temp_500' | 'auth_401' = 'ok';
+    let sentCounter = 0;
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = typeof input === 'string' ? input : input?.url || '';
+      if (u === 'https://api.resend.com/emails' && (!init?.method || init.method === 'POST')) {
+        sentCounter += 1;
+        if (resendMockMode === 'temp_500') {
+          return new Response(JSON.stringify({ message: 'Upstream temporary error' }), { status: 500 });
+        }
+        if (resendMockMode === 'auth_401') {
+          return new Response(JSON.stringify({ message: 'Invalid API key' }), { status: 401 });
+        }
+        return new Response(JSON.stringify({ id: `re_msg_${sentCounter}` }), { status: 200 });
+      }
+      if (u.startsWith('https://api.resend.com/emails/re_msg_')) {
+        const evt = resendMockMode === 'bounced' ? 'bounced' : 'delivered';
+        return new Response(JSON.stringify({ last_event: evt }), { status: 200 });
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+
+    let arjunScheduledId = '';
+    try {
+      // 6. Send a test email -> status is honestly 'accepted' with provider_message_id
+      const sentTest = await req('POST', '/api/emails/send', {
+        recipientEmail: 'hr@example.com',
+        subject: 'Clarification on Internship Joining',
+        bodyText: 'Dear HR, looking forward to onboarding details.',
+        draftId: arjunDraftId,
+        approved: true,
+      });
+      assert.equal(sentTest.status, 200);
+      assert.equal(sentTest.data.record.status, 'accepted');
+      assert.equal(sentTest.data.record.provider_message_id, 're_msg_1');
+      const acceptedMsgRecordId = sentTest.data.record.id;
+
+      // 9a. Duplicate immediate send prevented
+      const dupImmediate = await req('POST', '/api/emails/send', {
+        recipientEmail: 'hr@example.com',
+        subject: 'Clarification on Internship Joining',
+        bodyText: 'Dear HR, looking forward to onboarding details.',
+        approved: true,
+      });
+      assert.equal(dupImmediate.status, 200);
+      assert.equal(dupImmediate.data.duplicatePrevented, true);
+
+      // 10. Delivery status sync distinguishes accepted -> delivered / bounced
+      resendMockMode = 'delivered';
+      const synced = await req('POST', `/api/emails/scheduled/${acceptedMsgRecordId}/sync-status`);
+      assert.equal(synced.status, 200);
+      assert.equal(synced.data.record.status, 'delivered');
+
+      // 7 & 8. Schedule a past-due email and verify backend processor delivers it
+      resendMockMode = 'ok';
+      const schedDue = await req('POST', '/api/emails/schedule', {
+        recipientEmail: 'mentor@example.com',
+        subject: 'Scheduled Follow-Up Note',
+        bodyText: 'Checking in as scheduled.',
+        scheduledDate: '2026-01-01',
+        scheduledTime: '08:00',
+        timezone: 'Asia/Kolkata',
+        approved: true,
+      });
+      assert.equal(schedDue.status, 201);
+      assert.equal(schedDue.data.record.status, 'pending');
+      arjunScheduledId = schedDue.data.record.id;
+
+      // 9b. Duplicate scheduled email prevented
+      const schedDup = await req('POST', '/api/emails/schedule', {
+        recipientEmail: 'mentor@example.com',
+        subject: 'Scheduled Follow-Up Note',
+        bodyText: 'Checking in as scheduled.',
+        scheduledDate: '2026-01-01',
+        scheduledTime: '08:00',
+        timezone: 'Asia/Kolkata',
+        approved: true,
+      });
+      assert.equal(schedDup.status, 200);
+      assert.equal(schedDup.data.duplicatePrevented, true);
+
+      const procRes = await processDueScheduledEmails();
+      assert.ok(procRes.accepted >= 1);
+
+      // 11a. Temporary failure triggers retry backoff (stays pending, attempts=1, next_retry_at set)
+      resendMockMode = 'temp_500';
+      const schedRetry = await req('POST', '/api/emails/schedule', {
+        recipientEmail: 'retry@example.com',
+        subject: 'Transient Retry Test',
+        bodyText: 'Testing retry queue.',
+        scheduledDate: '2026-01-02',
+        scheduledTime: '08:00',
+        timezone: 'UTC',
+        approved: true,
+      });
+      assert.equal(schedRetry.status, 201);
+      await processDueScheduledEmails();
+      const hubAfterRetry = await req('GET', '/api/emails/hub');
+      const retryRow = hubAfterRetry.data.scheduled.find((r: any) => r.id === schedRetry.data.record.id);
+      assert.equal(retryRow.status, 'pending');
+      assert.equal(retryRow.attempts, 1);
+      assert.ok(retryRow.next_retry_at);
+
+      // 11b. Permanent auth failure marks status='failed' cleanly
+      resendMockMode = 'auth_401';
+      const failSend = await req('POST', '/api/emails/send', {
+        recipientEmail: 'fail@example.com',
+        subject: 'Permanent Failure Test',
+        bodyText: 'Testing 401 handling.',
+        approved: true,
+      });
+      assert.equal(failSend.status, 202);
+      assert.equal(failSend.data.record.status, 'failed');
+      assert.ok(failSend.data.record.last_error.includes('401'));
+
+      // Automation Settings + Unsubscribe & Event Run
+      const putSettings = await req('PUT', '/api/emails/settings', {
+        recipient_email: 'arjun.alerts@example.com',
+        timezone: 'Asia/Kolkata',
+        deadlines_enabled: true,
+        weekly_report_enabled: true,
+      });
+      assert.equal(putSettings.status, 200);
+      assert.equal(putSettings.data.settings.recipient_email, 'arjun.alerts@example.com');
+
+      const autoRun = await req('POST', '/api/emails/automation/run', { force: true });
+      assert.equal(autoRun.status, 200);
+    } finally {
+      globalThis.fetch = realFetch;
+      delete process.env.RESEND_API_KEY;
+    }
+
+    // 12. Cross-User Privacy Isolation: dileep@example.com CANNOT view, edit, delete, or cancel arjun_ece's drafts/emails
+    await req('POST', '/api/auth/logout');
+    cookieJar = '';
+    const dileepReLogin = await req('POST', '/api/auth/login', {
+      email: 'dileep@example.com',
+      password: 'StrongPassword123!',
+    });
+    assert.equal(dileepReLogin.status, 200);
+
+    const dileepEmailHub = await req('GET', '/api/emails/hub');
+    assert.equal(dileepEmailHub.status, 200);
+    assert.ok(!dileepEmailHub.data.drafts.some((d: any) => d.id === arjunDraftId));
+    assert.ok(!dileepEmailHub.data.scheduled.some((s: any) => s.id === arjunScheduledId));
+
+    const dileepStealDraft = await req('DELETE', `/api/emails/drafts/${arjunDraftId}`);
+    assert.equal(dileepStealDraft.status, 404);
+    const dileepStealSched = await req('POST', `/api/emails/scheduled/${arjunScheduledId}/sync-status`);
+    assert.equal(dileepStealSched.status, 404);
+
+    console.log('ALL NEXUS 2027 API, AI & EMAIL AUTOMATION TESTS PASSED (58/58 assertions)');
   } finally {
     server.close();
     await closeDb();

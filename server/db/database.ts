@@ -663,10 +663,83 @@ function getSharedSchemaStatements(isPg: boolean): string[] {
       body_text TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'sent',
       provider TEXT NOT NULL DEFAULT 'resend',
+      provider_message_id TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 1,
       error_message TEXT NOT NULL DEFAULT '',
       execution_id TEXT NOT NULL DEFAULT '',
       sent_for_date TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS email_automation_settings (
+      id TEXT PRIMARY KEY,
+      user_id TEXT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      recipient_email TEXT NOT NULL DEFAULT '',
+      timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+      reminder_frequency TEXT NOT NULL DEFAULT 'daily',
+      reminder_time TEXT NOT NULL DEFAULT '09:00',
+      lead_days INTEGER NOT NULL DEFAULT 2,
+      deadlines_enabled INTEGER NOT NULL DEFAULT 1,
+      tasks_milestones_enabled INTEGER NOT NULL DEFAULT 1,
+      goals_events_enabled INTEGER NOT NULL DEFAULT 1,
+      missed_activity_enabled INTEGER NOT NULL DEFAULT 1,
+      weekly_report_enabled INTEGER NOT NULL DEFAULT 1,
+      monthly_report_enabled INTEGER NOT NULL DEFAULT 1,
+      weekly_report_day INTEGER NOT NULL DEFAULT 0,
+      monthly_report_day INTEGER NOT NULL DEFAULT 1,
+      unsubscribed_all INTEGER NOT NULL DEFAULT 0,
+      last_deadline_run_date TEXT,
+      last_weekly_sent_week TEXT,
+      last_monthly_sent_month TEXT,
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS email_drafts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      recipient_email TEXT NOT NULL DEFAULT '',
+      subject TEXT NOT NULL,
+      body_text TEXT NOT NULL,
+      body_html TEXT NOT NULL DEFAULT '',
+      style TEXT NOT NULL DEFAULT 'formal_professional',
+      prompt_instruction TEXT NOT NULL DEFAULT '',
+      context_summary TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'draft',
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS scheduled_emails (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      draft_id TEXT REFERENCES email_drafts(id) ON DELETE SET NULL,
+      recipient_email TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      body_text TEXT NOT NULL,
+      body_html TEXT NOT NULL DEFAULT '',
+      source_type TEXT NOT NULL DEFAULT 'custom',
+      dedupe_key TEXT NOT NULL DEFAULT '',
+      timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+      scheduled_for_utc TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      next_retry_at TEXT,
+      provider TEXT NOT NULL DEFAULT 'resend',
+      provider_message_id TEXT NOT NULL DEFAULT '',
+      last_error TEXT NOT NULL DEFAULT '',
+      sent_at TEXT,
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
+    )`,
+    `CREATE TABLE IF NOT EXISTS email_templates (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      style TEXT NOT NULL DEFAULT 'formal_professional',
+      subject_template TEXT NOT NULL,
+      body_template TEXT NOT NULL,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT ${tsDefault},
+      updated_at TEXT NOT NULL DEFAULT ${tsDefault}
     )`,
     `CREATE TABLE IF NOT EXISTS agent_memory (
       id TEXT PRIMARY KEY,
@@ -693,6 +766,10 @@ function getSharedSchemaStatements(isPg: boolean): string[] {
     `CREATE INDEX IF NOT EXISTS idx_mentor_convos_user ON mentor_conversations(user_id)`,
     `CREATE INDEX IF NOT EXISTS idx_mentor_msgs_convo ON mentor_messages(conversation_id)`,
     `CREATE INDEX IF NOT EXISTS idx_digest_logs_user ON email_digest_logs(user_id, sent_for_date)`,
+    `CREATE INDEX IF NOT EXISTS idx_email_drafts_user ON email_drafts(user_id, updated_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_sched_emails_user_status ON scheduled_emails(user_id, status, scheduled_for_utc)`,
+    `CREATE INDEX IF NOT EXISTS idx_sched_emails_due ON scheduled_emails(status, scheduled_for_utc)`,
+    `CREATE INDEX IF NOT EXISTS idx_email_templates_user ON email_templates(user_id)`,
   ];
 }
 
@@ -718,6 +795,8 @@ async function runPostgresMigrations(pool: pg.Pool): Promise<void> {
       `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS proactive_suggestions_enabled INTEGER NOT NULL DEFAULT 1`,
       `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS preferred_language TEXT NOT NULL DEFAULT 'auto'`,
       `ALTER TABLE mentor_messages ADD COLUMN IF NOT EXISTS actions_json TEXT NOT NULL DEFAULT '[]'`,
+      `ALTER TABLE email_digest_logs ADD COLUMN IF NOT EXISTS provider_message_id TEXT NOT NULL DEFAULT ''`,
+      `ALTER TABLE email_digest_logs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 1`,
     ];
     for (const s of alterStmts) {
       await client.query(s);
@@ -746,6 +825,8 @@ function runSqliteMigrations(db: DatabaseSync): void {
   ensureColumn(db, 'profiles', 'proactive_suggestions_enabled', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'profiles', 'preferred_language', "TEXT NOT NULL DEFAULT 'auto'");
   ensureColumn(db, 'mentor_messages', 'actions_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'email_digest_logs', 'provider_message_id', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'email_digest_logs', 'attempts', 'INTEGER NOT NULL DEFAULT 1');
 }
 
 function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string): void {

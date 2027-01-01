@@ -2,6 +2,9 @@ import { dbAll, dbGet, dbRun } from '../db/database.js';
 import { generateId } from '../utils/crypto.js';
 import { computeUserAnalytics } from './analytics.js';
 import { buildMentorContext, generateFreeLlmText } from './aiMentor.js';
+import { resolveResendApiKey, sendViaFreeEmailProvider } from './emailProviderService.js';
+
+export { resolveResendApiKey };
 
 export type DigestType = 'morning' | 'evening';
 
@@ -369,57 +372,24 @@ function renderEmailShell(params: {
 </html>`;
 }
 
-export function resolveResendApiKey(): string {
-  const explicit = process.env.RESEND_API_KEY?.trim();
-  if (explicit) return explicit;
-  for (const candidate of [
-    process.env.email?.trim(),
-    process.env.EMAIL?.trim(),
-    process.env.key?.trim(),
-    process.env.KEY?.trim(),
-  ]) {
-    if (candidate && candidate.startsWith('re_')) return candidate;
-  }
-  return '';
-}
-
 export async function sendEmailViaResend(params: {
   to: string;
   subject: string;
   html: string;
   text: string;
-}): Promise<{ ok: boolean; provider: string; error?: string }> {
-  const apiKey = resolveResendApiKey();
-  if (!apiKey) {
-    const misnamedEmail = process.env.email?.trim() || process.env.EMAIL?.trim();
-    return {
-      ok: false,
-      provider: 'not_configured',
-      error: misnamedEmail
-        ? 'Found an "email" variable in Vercel, but it is not a Resend API key (starts with re_). Add your Resend API key from resend.com/api-keys as RESEND_API_KEY and redeploy.'
-        : 'RESEND_API_KEY is not configured on the server; digest saved to in-app logs.',
-    };
-  }
-
-  const from = process.env.EMAIL_FROM?.trim() || 'NEXUS 2027 <onboarding@resend.dev>';
-  try {
-    const res = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ from, to: [params.to], subject: params.subject, html: params.html, text: params.text }),
-    });
-
-    if (!res.ok) {
-      const errBody = await res.text();
-      return { ok: false, provider: 'resend', error: `Resend API error (${res.status}): ${errBody}` };
-    }
-    return { ok: true, provider: 'resend' };
-  } catch (err: any) {
-    return { ok: false, provider: 'resend', error: err?.message || 'Failed to reach Resend API' };
-  }
+}): Promise<{ ok: boolean; provider: string; providerMessageId: string; error?: string }> {
+  const res = await sendViaFreeEmailProvider({
+    to: params.to,
+    subject: params.subject,
+    html: params.html,
+    text: params.text,
+  });
+  return {
+    ok: res.ok,
+    provider: res.provider,
+    providerMessageId: res.providerMessageId,
+    error: res.error,
+  };
 }
 
 export async function dispatchDigestForUser(
@@ -447,6 +417,7 @@ export async function dispatchDigestForUser(
 
   let status = 'preview_only';
   let provider = 'none';
+  let providerMessageId = '';
   let errorMessage = '';
 
   if (recipient) {
@@ -457,8 +428,9 @@ export async function dispatchDigestForUser(
       text: digest.text,
     });
     provider = sendResult.provider;
+    providerMessageId = sendResult.providerMessageId;
     if (sendResult.ok) {
-      status = 'sent';
+      status = 'accepted';
       const col = type === 'morning' ? 'last_morning_sent_date' : 'last_evening_sent_date';
       await dbRun(`UPDATE profiles SET ${col} = ?, updated_at = ? WHERE user_id = ?`, [
         digest.localDate,
@@ -477,8 +449,8 @@ export async function dispatchDigestForUser(
   await dbRun(
     `INSERT INTO email_digest_logs (
       id, user_id, digest_type, recipient_email, subject, body_html, body_text,
-      status, provider, error_message, execution_id, sent_for_date
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      status, provider, provider_message_id, error_message, execution_id, sent_for_date
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       logId,
       userId,
@@ -489,13 +461,14 @@ export async function dispatchDigestForUser(
       digest.text,
       status,
       provider,
+      providerMessageId,
       errorMessage,
       options.executionId || '',
       digest.localDate,
     ]
   );
 
-  return { skipped: false, status, provider, errorMessage, recipient, digest, logId };
+  return { skipped: false, status, provider, providerMessageId, errorMessage, recipient, digest, logId };
 }
 
 export async function runScheduledDigests(executionId = ''): Promise<{ processed: number; sent: number }> {
