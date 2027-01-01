@@ -141,34 +141,71 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 5500): Promise<any 
   }
 }
 
+async function fetchTextWithTimeout(url: string, timeoutMs = 5500): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'NEXUS-2027-Personal-Assistant/1.0 (free-open-source-research)',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return await res.text();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseArxivEntries(xml: string): { title: string; url: string; snippet: string }[] {
+  const entries: { title: string; url: string; snippet: string }[] = [];
+  const matches = xml.match(/<entry>[\s\S]*?<\/entry>/g) || [];
+  for (const entry of matches.slice(0, 3)) {
+    const title = (entry.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '').replace(/\s+/g, ' ').trim();
+    const summary = (entry.match(/<summary>([\s\S]*?)<\/summary>/)?.[1] || '').replace(/\s+/g, ' ').trim();
+    const link = (entry.match(/<id>([\s\S]*?)<\/id>/)?.[1] || '').trim();
+    if (title && link) {
+      entries.push({
+        title: `[arXiv Paper] ${title}`,
+        url: link,
+        snippet: summary.slice(0, 320),
+      });
+    }
+  }
+  return entries;
+}
+
 /**
- * 100% Free, Zero-API-Key, Zero-Credit-Card Internet Research Tool
- * Uses Wikipedia Search/Summary APIs + DuckDuckGo Instant Answer API.
+ * 100% Free, Open-Source, Zero-API-Key Knowledge & Research Tool
+ * Uses Wikipedia (MediaWiki CC-BY-SA) + Cornell arXiv Open-Access API.
  */
 export async function fetchFreeWebResearch(rawQuery: string): Promise<WebResearchResult> {
   const query = rawQuery.trim().slice(0, 220);
   const cleanedTopic = query
-    .replace(/^(?:what\s+is|who\s+is|explain|tell\s+me\s+(?:about|something\s+interesting\s+about)|search\s+(?:for|about)|latest\s+(?:news|trends)\s+(?:on|about|in)|find\s+about)\s+/i, '')
+    .replace(/^(?:what\s+is|who\s+is|explain|tell\s+me\s+(?:about|something\s+interesting\s+about)|search\s+(?:for|about)|latest\s+(?:news|developments|trends|papers|research)\s+(?:on|about|in)|find\s+about)\s+/i, '')
     .replace(/[?!.]+$/g, '')
     .trim();
 
-  const [wikiSearch, ddg] = await Promise.all([
+  const wantsResearchPaper = /\b(paper|papers|research|arxiv|study|latest|developments|trends)\b/i.test(query);
+
+  const [wikiSearch, arxivXml] = await Promise.all([
     fetchJsonWithTimeout(
       `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanedTopic || query)}&srlimit=3&format=json&utf8=1`
     ),
-    fetchJsonWithTimeout(
-      `https://api.duckduckgo.com/?q=${encodeURIComponent(cleanedTopic || query)}&format=json&no_html=1&skip_disambig=1`
-    ),
+    wantsResearchPaper
+      ? fetchTextWithTimeout(
+          `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(cleanedTopic || query)}&start=0&max_results=3&sortBy=submittedDate&sortOrder=descending`
+        )
+      : Promise.resolve(null),
   ]);
 
   const sources: { title: string; url: string; snippet: string }[] = [];
 
-  if (ddg?.AbstractText) {
-    sources.push({
-      title: ddg.Heading || cleanedTopic,
-      url: ddg.AbstractURL || 'https://duckduckgo.com',
-      snippet: String(ddg.AbstractText).trim(),
-    });
+  if (arxivXml) {
+    sources.push(...parseArxivEntries(arxivXml));
   }
 
   const hits: any[] = wikiSearch?.query?.search || [];
@@ -197,13 +234,13 @@ export async function fetchFreeWebResearch(rawQuery: string): Promise<WebResearc
 
   const bestSummary =
     sources[0]?.snippet ||
-    `I couldn't find a verified encyclopedia summary for "${query}". Try asking with a more specific term or check your connected Gemini/Groq API key for deeper reasoning.`;
+    `I couldn't find an open-source encyclopedia or arXiv summary for "${query}". Try asking with a more specific term or connect a free-tier LLM key.`;
 
   return {
     query,
     summary: bestSummary,
     sources: sources.slice(0, 3),
-    provider: 'free_wikipedia_duckduckgo',
+    provider: 'free_open_source_wikipedia_arxiv',
   };
 }
 

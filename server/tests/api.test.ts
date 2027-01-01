@@ -9,7 +9,7 @@ process.env.SQLITE_PATH = testDbPath;
 process.env.NODE_ENV = 'test';
 
 import { createApp } from '../index.js';
-import { closeDb, ensureDbReady } from '../db/database.js';
+import { closeDb, ensureDbReady, normalizePgConnectionString } from '../db/database.js';
 
 async function runTests() {
   await ensureDbReady();
@@ -635,7 +635,11 @@ async function runTests() {
     assert.equal(clearHist.status, 200);
     assert.ok(clearHist.data.deletedCount > 0);
 
-    console.log('ALL NEXUS 2027 API & AI UPGRADE INTEGRATION TESTS PASSED (35/35 assertions)');
+    // Verify pg SSL normalization removes Vercel Runtime SECURITY WARNING
+    const normPg = normalizePgConnectionString('postgresql://user:pass@ep-demo.neon.tech/neondb?sslmode=require');
+    assert.ok(normPg.includes('sslmode=verify-full'));
+
+    console.log('ALL NEXUS 2027 API & AI UPGRADE INTEGRATION TESTS PASSED (36/36 assertions)');
   } finally {
     server.close();
     await closeDb();

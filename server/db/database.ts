@@ -74,9 +74,23 @@ function getSqlite(): DatabaseSync {
   return db;
 }
 
+export function normalizePgConnectionString(connStr: string): string {
+  if (!connStr) return connStr;
+  try {
+    const parsed = new URL(connStr);
+    const mode = parsed.searchParams.get('sslmode');
+    if (mode === 'prefer' || mode === 'require' || mode === 'verify-ca') {
+      parsed.searchParams.set('sslmode', 'verify-full');
+    }
+    return parsed.toString();
+  } catch {
+    return connStr.replace(/sslmode=(prefer|require|verify-ca)\b/gi, 'sslmode=verify-full');
+  }
+}
+
 function getPgPool(): pg.Pool {
   if (pgPool) return pgPool;
-  const connStr = getPostgresUrl();
+  const connStr = normalizePgConnectionString(getPostgresUrl());
   const isLocal = connStr.includes('localhost') || connStr.includes('127.0.0.1');
   pgPool = new Pool({
     connectionString: connStr,
