@@ -145,6 +145,48 @@ export async function buildMentorContext(userId: string): Promise<RetrievedMento
   };
 }
 
+export function getGeminiModelCandidates(): string[] {
+  const custom = process.env.GEMINI_MODEL?.trim();
+  return Array.from(
+    new Set([custom, 'gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-2.5-flash-lite'].filter(Boolean) as string[])
+  );
+}
+
+export async function callOpenAiCompatibleChat(opts: {
+  endpoint: string;
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  history: { role: 'user' | 'assistant'; content: string }[];
+  userMessage: string;
+  temperature: number;
+}): Promise<string | null> {
+  const res = await fetch(opts.endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${opts.apiKey}`,
+    },
+    body: JSON.stringify({
+      model: opts.model,
+      messages: [
+        { role: 'system', content: opts.systemPrompt },
+        ...opts.history.slice(-12).map((m) => ({
+          role: m.role,
+          content: m.content,
+        })),
+        { role: 'user', content: opts.userMessage },
+      ],
+      temperature: opts.temperature,
+      max_tokens: 1400,
+    }),
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as any;
+  const text = data?.choices?.[0]?.message?.content;
+  return typeof text === 'string' && text.trim() ? text.trim() : null;
+}
+
 export async function generateMentorReply(params: {
   userId: string;
   mode: MentorMode;
@@ -166,73 +208,72 @@ export async function generateMentorReply(params: {
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
-    try {
-      const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
-
-      const contents = [
-        ...params.history.slice(-12).map((m) => ({
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content }],
-        })),
-        { role: 'user', parts: [{ text: params.userMessage }] },
-      ];
-
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents,
-          generationConfig: { temperature: 0.6, maxOutputTokens: 1400 },
-        }),
-      });
-
-      if (response.ok) {
+    const contents = [
+      ...params.history.slice(-12).map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      })),
+      { role: 'user', parts: [{ text: params.userMessage }] },
+    ];
+    for (const model of getGeminiModelCandidates()) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents,
+            generationConfig: { temperature: 0.6, maxOutputTokens: 1400 },
+          }),
+        });
+        if (!response.ok) continue;
         const data = (await response.json()) as any;
         const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
         if (text && typeof text === 'string') {
           return { reply: text.trim(), providerUsed: `gemini:${model}`, context };
         }
+      } catch (err) {
+        console.error(`Gemini (${model}) call failed, trying next candidate:`, err);
       }
-    } catch (err) {
-      console.error('Gemini API call failed, trying Vercel AI Gateway / local context engine:', err);
     }
   }
 
-  const gatewayKey = (process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN)?.trim();
-  if (gatewayKey) {
-    try {
-      const gwModel = process.env.AI_GATEWAY_MODEL?.trim() || 'google/gemini-2.5-flash';
-      const gwRes = await fetch('https://ai-gateway.vercel.sh/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${gatewayKey}`,
-        },
-        body: JSON.stringify({
-          model: gwModel,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            ...params.history.slice(-12).map((m) => ({
-              role: m.role,
-              content: m.content,
-            })),
-            { role: 'user', content: params.userMessage },
-          ],
-          temperature: 0.6,
-          max_tokens: 1400,
-        }),
-      });
-      if (gwRes.ok) {
-        const gwData = (await gwRes.json()) as any;
-        const text = gwData?.choices?.[0]?.message?.content;
-        if (text && typeof text === 'string') {
-          return { reply: text.trim(), providerUsed: `ai-gateway:${gwModel}`, context };
+  const openAiTargets = [
+    process.env.GROQ_API_KEY?.trim()
+      ? {
+          endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+          apiKey: process.env.GROQ_API_KEY.trim(),
+          model: process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile',
+          label: 'groq',
         }
+      : null,
+    (process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN)?.trim()
+      ? {
+          endpoint: 'https://ai-gateway.vercel.sh/v1/chat/completions',
+          apiKey: (process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN)!.trim(),
+          model: process.env.AI_GATEWAY_MODEL?.trim() || 'google/gemini-2.5-flash',
+          label: 'ai-gateway',
+        }
+      : null,
+  ].filter(Boolean) as { endpoint: string; apiKey: string; model: string; label: string }[];
+
+  for (const target of openAiTargets) {
+    try {
+      const text = await callOpenAiCompatibleChat({
+        endpoint: target.endpoint,
+        apiKey: target.apiKey,
+        model: target.model,
+        systemPrompt,
+        history: params.history,
+        userMessage: params.userMessage,
+        temperature: 0.6,
+      });
+      if (text) {
+        return { reply: text, providerUsed: `${target.label}:${target.model}`, context };
       }
     } catch (err) {
-      console.error('Vercel AI Gateway mentor call failed, using local context engine:', err);
+      console.error(`${target.label} mentor call failed, trying next fallback:`, err);
     }
   }
 

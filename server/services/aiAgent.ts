@@ -1,4 +1,4 @@
-import { MENTOR_MODES, generateMentorReply, type MentorMode } from './aiMentor.js';
+import { MENTOR_MODES, generateMentorReply, getGeminiModelCandidates, type MentorMode } from './aiMentor.js';
 import {
   executeAgentTool,
   todayIso,
@@ -395,158 +395,192 @@ export async function runAgentTurn(params: {
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
-    try {
-      const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+    const baseContents: any[] = [
+      ...params.history.slice(-12).map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      })),
+      { role: 'user', parts: [{ text: cleanMessage }] },
+    ];
 
-      const contents: any[] = [
-        ...params.history.slice(-12).map((m) => ({
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content }],
-        })),
-        { role: 'user', parts: [{ text: cleanMessage }] },
-      ];
+    for (const model of getGeminiModelCandidates()) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+        const contents = [...baseContents];
+        let shouldTryNextModel = false;
 
-      for (let step = 0; step < 5; step++) {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents,
-            tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }],
-            generationConfig: { temperature: 0.4, maxOutputTokens: 1400 },
-          }),
-        });
-
-        if (!res.ok) break;
-        const data = (await res.json()) as any;
-        const candidateParts = data?.candidates?.[0]?.content?.parts || [];
-        const fnCalls = candidateParts.filter((p: any) => p.functionCall);
-
-        if (fnCalls.length === 0) {
-          const text = candidateParts
-            .map((p: any) => p.text || '')
-            .join('\n')
-            .trim();
-          if (text) {
-            return {
-              reply: text,
-              language: normalized.language,
-              actions,
-              navigationRoute,
-              requiresConfirmation,
-              proactiveSuggestions,
-              memoryUsed,
-              providerUsed: `nexus-ai-gemini:${model}`,
-              context: memoryBundle.profileMemory,
-            };
-          }
-          break;
-        }
-
-        contents.push({ role: 'model', parts: candidateParts });
-        const fnResponses: any[] = [];
-        for (const fc of fnCalls) {
-          const callName = fc.functionCall.name;
-          const callArgs = fc.functionCall.args || {};
-          const exec = await executeAgentTool(params.userId, callName, callArgs);
-          if (exec.action) actions.push(exec.action);
-          if (exec.navigationRoute) navigationRoute = exec.navigationRoute;
-          if (exec.requiresConfirmation) requiresConfirmation = exec.requiresConfirmation;
-          fnResponses.push({
-            functionResponse: {
-              name: callName,
-              response: exec.result,
-            },
+        for (let step = 0; step < 5; step++) {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemPrompt }] },
+              contents,
+              tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }],
+              generationConfig: { temperature: 0.4, maxOutputTokens: 1400 },
+            }),
           });
+
+          if (!res.ok) {
+            if (step === 0) shouldTryNextModel = true;
+            break;
+          }
+          const data = (await res.json()) as any;
+          const candidateParts = data?.candidates?.[0]?.content?.parts || [];
+          const fnCalls = candidateParts.filter((p: any) => p.functionCall);
+
+          if (fnCalls.length === 0) {
+            const text = candidateParts
+              .map((p: any) => p.text || '')
+              .join('\n')
+              .trim();
+            if (text) {
+              return {
+                reply: text,
+                language: normalized.language,
+                actions,
+                navigationRoute,
+                requiresConfirmation,
+                proactiveSuggestions,
+                memoryUsed,
+                providerUsed: `nexus-ai-gemini:${model}`,
+                context: memoryBundle.profileMemory,
+              };
+            }
+            break;
+          }
+
+          contents.push({ role: 'model', parts: candidateParts });
+          const fnResponses: any[] = [];
+          for (const fc of fnCalls) {
+            const callName = fc.functionCall.name;
+            const callArgs = fc.functionCall.args || {};
+            const exec = await executeAgentTool(params.userId, callName, callArgs);
+            if (exec.action) actions.push(exec.action);
+            if (exec.navigationRoute) navigationRoute = exec.navigationRoute;
+            if (exec.requiresConfirmation) requiresConfirmation = exec.requiresConfirmation;
+            fnResponses.push({
+              functionResponse: {
+                name: callName,
+                response: exec.result,
+              },
+            });
+          }
+          contents.push({ role: 'user', parts: fnResponses });
         }
-        contents.push({ role: 'user', parts: fnResponses });
+
+        if (!shouldTryNextModel) break;
+      } catch (err) {
+        console.error(`Gemini (${model}) NEXUS AI failed, trying next model:`, err);
       }
-    } catch (err) {
-      console.error('Gemini NEXUS AI failed, trying Vercel AI Gateway / local bilingual engine:', err);
     }
   }
 
-  const gatewayKey = (process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN)?.trim();
-  if (gatewayKey) {
-    try {
-      const gwModel = process.env.AI_GATEWAY_MODEL?.trim() || 'google/gemini-2.5-flash';
-      const gwTools = GEMINI_TOOL_DECLARATIONS.map((t) => ({
-        type: 'function',
-        function: {
-          name: t.name,
-          description: t.description,
-          parameters: toOpenAiSchema(t.parameters),
-        },
-      }));
-      const gwMessages: any[] = [
-        { role: 'system', content: systemPrompt },
-        ...params.history.slice(-12).map((m) => ({ role: m.role, content: m.content })),
-        { role: 'user', content: cleanMessage },
-      ];
-
-      for (let step = 0; step < 5; step++) {
-        const res = await fetch('https://ai-gateway.vercel.sh/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${gatewayKey}`,
-          },
-          body: JSON.stringify({
-            model: gwModel,
-            messages: gwMessages,
-            tools: gwTools,
-            temperature: 0.4,
-            max_tokens: 1400,
-          }),
-        });
-
-        if (!res.ok) break;
-        const data = (await res.json()) as any;
-        const choice = data?.choices?.[0]?.message;
-        const toolCalls = Array.isArray(choice?.tool_calls) ? choice.tool_calls : [];
-
-        if (toolCalls.length === 0) {
-          const text = typeof choice?.content === 'string' ? choice.content.trim() : '';
-          if (text) {
-            return {
-              reply: text,
-              language: normalized.language,
-              actions,
-              navigationRoute,
-              requiresConfirmation,
-              proactiveSuggestions,
-              memoryUsed,
-              providerUsed: `ai-gateway:${gwModel}`,
-              context: memoryBundle.profileMemory,
-            };
-          }
-          break;
+  const openAiTargets = [
+    process.env.GROQ_API_KEY?.trim()
+      ? {
+          endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+          apiKey: process.env.GROQ_API_KEY.trim(),
+          model: process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile',
+          label: 'groq',
         }
+      : null,
+    (process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN)?.trim()
+      ? {
+          endpoint: 'https://ai-gateway.vercel.sh/v1/chat/completions',
+          apiKey: (process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN)!.trim(),
+          model: process.env.AI_GATEWAY_MODEL?.trim() || 'google/gemini-2.5-flash',
+          label: 'ai-gateway',
+        }
+      : null,
+  ].filter(Boolean) as { endpoint: string; apiKey: string; model: string; label: string }[];
 
-        gwMessages.push(choice);
-        for (const tc of toolCalls) {
-          const callName = tc?.function?.name || '';
-          let callArgs: Record<string, any> = {};
-          try {
-            callArgs = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
-          } catch {
-            callArgs = {};
-          }
-          const exec = await executeAgentTool(params.userId, callName, callArgs);
-          if (exec.action) actions.push(exec.action);
-          if (exec.navigationRoute) navigationRoute = exec.navigationRoute;
-          if (exec.requiresConfirmation) requiresConfirmation = exec.requiresConfirmation;
-          gwMessages.push({
-            role: 'tool',
-            tool_call_id: tc.id,
-            content: JSON.stringify(exec.result),
+  if (openAiTargets.length > 0) {
+    const oaiTools = GEMINI_TOOL_DECLARATIONS.map((t) => ({
+      type: 'function',
+      function: {
+        name: t.name,
+        description: t.description,
+        parameters: toOpenAiSchema(t.parameters),
+      },
+    }));
+
+    for (const target of openAiTargets) {
+      try {
+        const oaiMessages: any[] = [
+          { role: 'system', content: systemPrompt },
+          ...params.history.slice(-12).map((m) => ({ role: m.role, content: m.content })),
+          { role: 'user', content: cleanMessage },
+        ];
+        let shouldTryNextProvider = false;
+
+        for (let step = 0; step < 5; step++) {
+          const res = await fetch(target.endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${target.apiKey}`,
+            },
+            body: JSON.stringify({
+              model: target.model,
+              messages: oaiMessages,
+              tools: oaiTools,
+              temperature: 0.4,
+              max_tokens: 1400,
+            }),
           });
+
+          if (!res.ok) {
+            if (step === 0) shouldTryNextProvider = true;
+            break;
+          }
+          const data = (await res.json()) as any;
+          const choice = data?.choices?.[0]?.message;
+          const toolCalls = Array.isArray(choice?.tool_calls) ? choice.tool_calls : [];
+
+          if (toolCalls.length === 0) {
+            const text = typeof choice?.content === 'string' ? choice.content.trim() : '';
+            if (text) {
+              return {
+                reply: text,
+                language: normalized.language,
+                actions,
+                navigationRoute,
+                requiresConfirmation,
+                proactiveSuggestions,
+                memoryUsed,
+                providerUsed: `${target.label}:${target.model}`,
+                context: memoryBundle.profileMemory,
+              };
+            }
+            break;
+          }
+
+          oaiMessages.push(choice);
+          for (const tc of toolCalls) {
+            const callName = tc?.function?.name || '';
+            let callArgs: Record<string, any> = {};
+            try {
+              callArgs = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+            } catch {
+              callArgs = {};
+            }
+            const exec = await executeAgentTool(params.userId, callName, callArgs);
+            if (exec.action) actions.push(exec.action);
+            if (exec.navigationRoute) navigationRoute = exec.navigationRoute;
+            if (exec.requiresConfirmation) requiresConfirmation = exec.requiresConfirmation;
+            oaiMessages.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              content: JSON.stringify(exec.result),
+            });
+          }
         }
+
+        if (!shouldTryNextProvider) break;
+      } catch (err) {
+        console.error(`${target.label} NEXUS AI failed, trying next fallback:`, err);
       }
-    } catch (err) {
-      console.error('Vercel AI Gateway NEXUS AI failed, using local bilingual engine:', err);
     }
   }
 

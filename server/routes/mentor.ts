@@ -11,8 +11,16 @@ router.use(requireAuth);
 
 router.get('/status', (_req, res) => {
   res.json({
-    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.AI_GATEWAY_API_KEY?.trim()),
-    model: process.env.GEMINI_MODEL?.trim() || process.env.AI_GATEWAY_MODEL?.trim() || 'gemini-2.5-flash',
+    geminiConfigured: Boolean(
+      process.env.GEMINI_API_KEY?.trim() ||
+        process.env.GROQ_API_KEY?.trim() ||
+        process.env.AI_GATEWAY_API_KEY?.trim()
+    ),
+    model:
+      process.env.GEMINI_MODEL?.trim() ||
+      (process.env.GROQ_API_KEY?.trim() ? process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile' : '') ||
+      process.env.AI_GATEWAY_MODEL?.trim() ||
+      'gemini-3.8-flash',
     modes: MENTOR_MODES,
   });
 });
