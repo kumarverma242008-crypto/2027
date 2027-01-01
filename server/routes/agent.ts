@@ -15,7 +15,7 @@ import {
   updateMemoryItem,
   type MemoryCategory,
 } from '../services/memoryService.js';
-import type { MentorMode } from '../services/aiMentor.js';
+import { resolveFreeGeminiKey, resolveFreeGroqKey, type MentorMode } from '../services/aiMentor.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -50,7 +50,7 @@ router.get('/hub', async (req: AuthenticatedRequest, res, next) => {
     const recentActions = recentMsgs.flatMap((m) => safeJsonArray(m.actions_json)).slice(0, 8);
 
     res.json({
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.GROQ_API_KEY?.trim()),
+      geminiConfigured: Boolean(resolveFreeGeminiKey() || resolveFreeGroqKey()),
       preferredLanguage: profile?.preferred_language || 'auto',
       proactiveSuggestionsEnabled: profile?.proactive_suggestions_enabled !== 0,
       dailyFocus: profile?.daily_focus || '',

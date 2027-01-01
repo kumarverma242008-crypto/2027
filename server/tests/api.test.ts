@@ -10,6 +10,8 @@ process.env.NODE_ENV = 'test';
 
 import { createApp } from '../index.js';
 import { closeDb, ensureDbReady, normalizePgConnectionString } from '../db/database.js';
+import { resolveResendApiKey } from '../services/dailyDigest.js';
+import { resolveFreeGeminiKey, resolveFreeGroqKey } from '../services/aiMentor.js';
 
 async function runTests() {
   await ensureDbReady();
@@ -653,7 +655,22 @@ async function runTests() {
     const secRes = await fetch(`${baseUrl}/api/health`);
     assert.ok(secRes.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"));
 
-    console.log('ALL NEXUS 2027 API & AI UPGRADE INTEGRATION TESTS PASSED (38/38 assertions)');
+    // Verify prefix-safe key resolvers pick up common misnamed env vars cleanly without false positives
+    try {
+      process.env.email = 're_test_12345';
+      process.env.key = 'AIzaSyTestFakeKey123';
+      assert.equal(resolveResendApiKey(), 're_test_12345');
+      assert.equal(resolveFreeGeminiKey(), 'AIzaSyTestFakeKey123');
+      process.env.email = 'not_a_resend_key@gmail.com';
+      process.env.key = 'gsk_test_groq_999';
+      assert.equal(resolveResendApiKey(), '');
+      assert.equal(resolveFreeGroqKey(), 'gsk_test_groq_999');
+    } finally {
+      delete process.env.email;
+      delete process.env.key;
+    }
+
+    console.log('ALL NEXUS 2027 API & AI UPGRADE INTEGRATION TESTS PASSED (42/42 assertions)');
   } finally {
     server.close();
     await closeDb();

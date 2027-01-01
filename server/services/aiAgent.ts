@@ -4,6 +4,8 @@ import {
   fetchWithTimeoutRetry,
   generateMentorReply,
   getGeminiModelCandidates,
+  resolveFreeGeminiKey,
+  resolveFreeGroqKey,
   type MentorMode,
 } from './aiMentor.js';
 import {
@@ -515,7 +517,7 @@ export async function runAgentTurn(params: {
 
   let fallbackNotice: string | undefined;
 
-  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  const geminiKey = resolveFreeGeminiKey();
   if (geminiKey) {
     const baseContents: any[] = [
       ...params.history.slice(-12).map((m) => ({
@@ -604,7 +606,7 @@ export async function runAgentTurn(params: {
     }
   }
 
-  const groqKey = process.env.GROQ_API_KEY?.trim();
+  const groqKey = resolveFreeGroqKey();
   if (groqKey) {
     const oaiTools = GEMINI_TOOL_DECLARATIONS.map((t) => ({
       type: 'function',

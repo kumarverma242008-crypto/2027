@@ -147,6 +147,29 @@ export async function buildMentorContext(userId: string): Promise<RetrievedMento
   };
 }
 
+export function resolveFreeGeminiKey(): string {
+  const explicit = process.env.GEMINI_API_KEY?.trim();
+  if (explicit) return explicit;
+  for (const candidate of [
+    process.env.key?.trim(),
+    process.env.KEY?.trim(),
+    process.env.email?.trim(),
+    process.env.EMAIL?.trim(),
+  ]) {
+    if (candidate && candidate.startsWith('AIza')) return candidate;
+  }
+  return '';
+}
+
+export function resolveFreeGroqKey(): string {
+  const explicit = process.env.GROQ_API_KEY?.trim();
+  if (explicit) return explicit;
+  for (const candidate of [process.env.key?.trim(), process.env.KEY?.trim()]) {
+    if (candidate && candidate.startsWith('gsk_')) return candidate;
+  }
+  return '';
+}
+
 export function getGeminiModelCandidates(): string[] {
   const custom = process.env.GEMINI_MODEL?.trim();
   return Array.from(
@@ -215,7 +238,7 @@ export async function generateFreeLlmText(opts: {
   const history = opts.history || [];
   let failureNotice: string | undefined;
 
-  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  const geminiKey = resolveFreeGeminiKey();
   if (geminiKey) {
     const contents = [
       ...history.slice(-12).map((m) => ({
@@ -258,7 +281,7 @@ export async function generateFreeLlmText(opts: {
     }
   }
 
-  const groqKey = process.env.GROQ_API_KEY?.trim();
+  const groqKey = resolveFreeGroqKey();
   if (groqKey) {
     const groqModel = process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile';
     try {

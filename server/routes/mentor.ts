@@ -3,7 +3,13 @@ import { z } from 'zod';
 import { dbAll, dbGet, dbRun } from '../db/database.js';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
 import { generateId } from '../utils/crypto.js';
-import { buildMentorContext, MENTOR_MODES, type MentorMode } from '../services/aiMentor.js';
+import {
+  buildMentorContext,
+  MENTOR_MODES,
+  resolveFreeGeminiKey,
+  resolveFreeGroqKey,
+  type MentorMode,
+} from '../services/aiMentor.js';
 import { runAgentTurn } from '../services/aiAgent.js';
 
 const router = Router();
@@ -11,10 +17,10 @@ router.use(requireAuth);
 
 router.get('/status', (_req, res) => {
   res.json({
-    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.GROQ_API_KEY?.trim()),
+    geminiConfigured: Boolean(resolveFreeGeminiKey() || resolveFreeGroqKey()),
     model:
       process.env.GEMINI_MODEL?.trim() ||
-      (process.env.GROQ_API_KEY?.trim() ? process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile' : '') ||
+      (resolveFreeGroqKey() ? process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile' : '') ||
       'nexus-ai-local-bilingual',
     modes: MENTOR_MODES,
   });

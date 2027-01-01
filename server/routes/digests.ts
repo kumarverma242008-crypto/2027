@@ -5,6 +5,7 @@ import {
   buildMorningDigest,
   buildEveningDigest,
   dispatchDigestForUser,
+  resolveResendApiKey,
   type DigestType,
 } from '../services/dailyDigest.js';
 
@@ -28,7 +29,7 @@ router.get('/preview', async (req: AuthenticatedRequest, res, next) => {
     res.json({
       digest,
       recipientEmail: profile?.notification_email || req.user!.email || '',
-      resendConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
+      resendConfigured: Boolean(resolveResendApiKey()),
     });
   } catch (err) {
     next(err);

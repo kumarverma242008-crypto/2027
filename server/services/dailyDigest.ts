@@ -369,18 +369,35 @@ function renderEmailShell(params: {
 </html>`;
 }
 
+export function resolveResendApiKey(): string {
+  const explicit = process.env.RESEND_API_KEY?.trim();
+  if (explicit) return explicit;
+  for (const candidate of [
+    process.env.email?.trim(),
+    process.env.EMAIL?.trim(),
+    process.env.key?.trim(),
+    process.env.KEY?.trim(),
+  ]) {
+    if (candidate && candidate.startsWith('re_')) return candidate;
+  }
+  return '';
+}
+
 export async function sendEmailViaResend(params: {
   to: string;
   subject: string;
   html: string;
   text: string;
 }): Promise<{ ok: boolean; provider: string; error?: string }> {
-  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const apiKey = resolveResendApiKey();
   if (!apiKey) {
+    const misnamedEmail = process.env.email?.trim() || process.env.EMAIL?.trim();
     return {
       ok: false,
       provider: 'not_configured',
-      error: 'RESEND_API_KEY is not configured on the server; digest saved to in-app logs.',
+      error: misnamedEmail
+        ? 'Found an "email" variable in Vercel, but it is not a Resend API key (starts with re_). Add your Resend API key from resend.com/api-keys as RESEND_API_KEY and redeploy.'
+        : 'RESEND_API_KEY is not configured on the server; digest saved to in-app logs.',
     };
   }
 
