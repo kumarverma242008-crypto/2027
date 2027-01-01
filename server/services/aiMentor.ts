@@ -362,17 +362,29 @@ async function buildGroundedLocalMentorReply(
     language === 'te-en' ||
     /\b(nenu|naaku|ivala|repu|ela|em|gurinchi|chesanu|chupinchu)\b|[\u0C00-\u0C7F]/i.test(userMessage);
 
-  // Warm greeting handling
-  if (/^(hi|hello|hey|good\s+(?:morning|afternoon|evening)|namaste|namaskaram|ela\s+unnav|hi\s+nexus|hello\s+nexus|thanks|thank\s+you)[!.,\s]*$/i.test(lower)) {
+  // Casual greeting, conversational address ("Hi ChatGPT, can you speak to me?"), or capability check
+  const isGreetingOrDirectChat =
+    intent === 'general_conversation' ||
+    /^(hi|hello|hey|yo|good\s+(?:morning|afternoon|evening)|namaste|namaskaram|ela\s+unnav|thanks|thank\s+you)/i.test(lower) ||
+    /\b(speak\s+(?:to|with)\s+me|talk\s+(?:to|with)\s+me|chat\s+with\s+me|hear\s+me|listen\s+to\s+me|who\s+are\s+you|what\s+is\s+your\s+name|what\s+can\s+you\s+do|can\s+you\s+(?:speak|talk|hear|help))\b/i.test(
+      lower
+    );
+
+  if (isGreetingOrDirectChat) {
+    if (/\b(?:who\s+are\s+you|what\s+is\s+your\s+name|what\s+can\s+you\s+do)\b/i.test(lower)) {
+      return isTelugu
+        ? `Nenu **NEXUS AI** — mee personal engineering assistant & mentor. Nenu English mariyu తెలుగు lo matladagalanu, technical concepts explain chestanu, mee study logs & tasks update chestanu, mariyu projects track chestanu.`
+        : `I'm **NEXUS AI**, your personal engineering assistant and mentor inside NEXUS 2027. I can talk with you in English or తెలుగు, explain AI & ECE concepts, research open-source papers/topics, and update your tasks, study logs, and projects directly.`;
+    }
     const focusNote = ctx.profile.dailyFocus
       ? `Your active focus is **${ctx.profile.dailyFocus}**.`
-      : `What would you like to learn, discuss, or plan today?`;
+      : `What would you like to talk about, learn, or get done today?`;
     return isTelugu
-      ? `Hey ${firstName}! Nenu baagunnanu, ready ga unnanu. ${focusNote} Eeroju manam em nerchukundam leda build cheddam?`
-      : `Hey ${firstName}! Good to see you. ${focusNote}`;
+      ? `Hey ${firstName}! Nenu **NEXUS AI** — tappakunda maatladutanu! English leda తెలుగు lo edaina adagandi. ${focusNote}`
+      : `Hey ${firstName}! I'm **NEXUS AI**, right here and listening. Yes, we can speak or chat in English, తెలుగు, or mixed Tenglish. ${focusNote}`;
   }
 
-  // General Knowledge / Internet Research -> NEVER dump database!
+  // General Knowledge / Internet Research -> ONLY when truly asking an encyclopedic/concept/research question!
   if (intent === 'general_knowledge' || intent === 'internet_research') {
     const gen = await answerGeneralQuestionLocally({
       query: userMessage,
@@ -402,17 +414,18 @@ async function buildGroundedLocalMentorReply(
     ].join('\n');
   }
 
-  // Known technical/conceptual explainers
-  const maybeConcept = await answerGeneralQuestionLocally({
-    query: userMessage,
-    language,
-    intentCategory: 'general_knowledge',
-  });
+  // Curated local concept explainers ONLY (never blind Wikipedia search on general chat!)
   if (
-    maybeConcept.usedWebResearch ||
-    /\b(vlsi|embedded|backpropagation|neural|artificial intelligence|machine learning|tinyml|edge ai|space)\b/i.test(lower)
+    /\b(vlsi|embedded|backpropagation|neural|artificial intelligence|machine learning|tinyml|edge ai|space\s+technology|cubesat|satellite)\b/i.test(
+      lower
+    )
   ) {
-    return maybeConcept.reply;
+    const gen = await answerGeneralQuestionLocally({
+      query: userMessage,
+      language,
+      intentCategory: 'general_knowledge',
+    });
+    return gen.reply;
   }
 
   if (/confused|where\s+to\s+start|how\s+to\s+start|ai\s+agents?|tool\s+calling|rag|transformers?/i.test(lower)) {

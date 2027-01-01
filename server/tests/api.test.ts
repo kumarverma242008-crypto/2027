@@ -639,7 +639,21 @@ async function runTests() {
     const normPg = normalizePgConnectionString('postgresql://user:pass@ep-demo.neon.tech/neondb?sslmode=require');
     assert.ok(normPg.includes('sslmode=verify-full'));
 
-    console.log('ALL NEXUS 2027 API & AI UPGRADE INTEGRATION TESTS PASSED (36/36 assertions)');
+    // Regression Test: Conversational greetings/speech checks must NEVER trigger irrelevant Wikipedia movie results
+    const hiChatGpt = await req('POST', '/api/agent/chat', {
+      message: 'Hi ChatGPT, can you speak to me?',
+    });
+    assert.equal(hiChatGpt.status, 201);
+    assert.equal(hiChatGpt.data.intentCategory, 'general_conversation');
+    assert.equal(hiChatGpt.data.actions.length, 0);
+    assert.ok(!/movie|film|2023|wikipedia/i.test(hiChatGpt.data.reply));
+    assert.ok(/NEXUS AI/i.test(hiChatGpt.data.reply));
+
+    // Security header check (Helmet CSP + nosniff)
+    const secRes = await fetch(`${baseUrl}/api/health`);
+    assert.ok(secRes.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"));
+
+    console.log('ALL NEXUS 2027 API & AI UPGRADE INTEGRATION TESTS PASSED (38/38 assertions)');
   } finally {
     server.close();
     await closeDb();

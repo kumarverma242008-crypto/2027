@@ -178,6 +178,51 @@ function parseArxivEntries(xml: string): { title: string; url: string; snippet: 
   return entries;
 }
 
+const RESEARCH_STOPWORDS = new Set([
+  'hi',
+  'hello',
+  'hey',
+  'chatgpt',
+  'nexus',
+  'gemini',
+  'you',
+  'me',
+  'my',
+  'your',
+  'can',
+  'could',
+  'would',
+  'will',
+  'please',
+  'speak',
+  'talk',
+  'tell',
+  'about',
+  'what',
+  'who',
+  'why',
+  'how',
+  'the',
+  'and',
+  'for',
+  'with',
+  'to',
+  'is',
+  'are',
+  'something',
+  'interesting',
+]);
+
+function isRelevantWikiResult(cleanedTopic: string, wikiTitle: string): boolean {
+  const subjectWords = cleanedTopic
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !RESEARCH_STOPWORDS.has(w));
+  if (subjectWords.length === 0) return false;
+  const lowerTitle = wikiTitle.toLowerCase();
+  return subjectWords.some((w) => lowerTitle.includes(w));
+}
+
 /**
  * 100% Free, Open-Source, Zero-API-Key Knowledge & Research Tool
  * Uses Wikipedia (MediaWiki CC-BY-SA) + Cornell arXiv Open-Access API.
@@ -189,15 +234,29 @@ export async function fetchFreeWebResearch(rawQuery: string): Promise<WebResearc
     .replace(/[?!.]+$/g, '')
     .trim();
 
+  const meaningfulWords = cleanedTopic
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !RESEARCH_STOPWORDS.has(w));
+
+  if (meaningfulWords.length === 0) {
+    return {
+      query,
+      summary: '',
+      sources: [],
+      provider: 'free_open_source_wikipedia_arxiv',
+    };
+  }
+
   const wantsResearchPaper = /\b(paper|papers|research|arxiv|study|latest|developments|trends)\b/i.test(query);
 
   const [wikiSearch, arxivXml] = await Promise.all([
     fetchJsonWithTimeout(
-      `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(cleanedTopic || query)}&srlimit=3&format=json&utf8=1`
+      `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(meaningfulWords.join(' '))}&srlimit=3&format=json&utf8=1`
     ),
     wantsResearchPaper
       ? fetchTextWithTimeout(
-          `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(cleanedTopic || query)}&start=0&max_results=3&sortBy=submittedDate&sortOrder=descending`
+          `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(meaningfulWords.join(' '))}&start=0&max_results=3&sortBy=submittedDate&sortOrder=descending`
         )
       : Promise.resolve(null),
   ]);
@@ -209,19 +268,20 @@ export async function fetchFreeWebResearch(rawQuery: string): Promise<WebResearc
   }
 
   const hits: any[] = wikiSearch?.query?.search || [];
-  if (hits.length > 0) {
-    const topTitle = hits[0].title;
+  const relevantHits = hits.filter((h) => isRelevantWikiResult(cleanedTopic, String(h.title || '')));
+  if (relevantHits.length > 0) {
+    const topTitle = relevantHits[0].title;
     const summaryData = await fetchJsonWithTimeout(
       `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(topTitle.replace(/\s+/g, '_'))}`
     );
-    if (summaryData?.extract) {
+    if (summaryData?.extract && summaryData?.type !== 'disambiguation') {
       sources.unshift({
         title: summaryData.title || topTitle,
         url: summaryData?.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${encodeURIComponent(topTitle.replace(/\s+/g, '_'))}`,
         snippet: String(summaryData.extract).trim(),
       });
     } else {
-      for (const h of hits.slice(0, 2)) {
+      for (const h of relevantHits.slice(0, 2)) {
         const cleanSnippet = String(h.snippet || '').replace(/<[^>]+>/g, '').trim();
         sources.push({
           title: h.title,

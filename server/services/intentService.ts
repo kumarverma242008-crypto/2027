@@ -218,8 +218,19 @@ export function classifyIntent(
 
   const trimmed = rawText.trim().toLowerCase();
 
-  // Conversational greetings / gratitude
-  if (/^(?:hi|hello|hey|good\s*(?:morning|afternoon|evening)|namaste|namaskaram|thanks|thank\s*you|ok|okay|cool|nice|great|bye|goodbye)(?:\s+nexus)?[.!?\s]*$/i.test(trimmed)) {
+  // Conversational greetings, addressing the assistant, or voice/capability chat
+  const assistantDirectChatRe =
+    /^(?:hi|hello|hey|yo|good\s*(?:morning|afternoon|evening)|namaste|namaskaram|greetings)\b/i;
+  const assistantCapabilityRe =
+    /\b(?:speak\s+(?:to|with)\s+me|talk\s+(?:to|with)\s+me|chat\s+with\s+me|hear\s+me|listen\s+to\s+me|are\s+you\s+(?:there|listening|alive|free|ready)|who\s+are\s+you|what\s+is\s+your\s+name|what\s+can\s+you\s+do|can\s+you\s+(?:speak|talk|hear|help\s+me)|chatgpt|gpt|gemini)\b/i;
+
+  if (
+    /^(?:hi|hello|hey|good\s*(?:morning|afternoon|evening)|namaste|namaskaram|thanks|thank\s*you|ok|okay|cool|nice|great|bye|goodbye)(?:\s+(?:nexus|chatgpt|ai|bro|buddy))?[.!?\s]*$/i.test(
+      trimmed
+    ) ||
+    assistantCapabilityRe.test(trimmed) ||
+    (assistantDirectChatRe.test(trimmed) && !/\b(add|create|update|complete|log|learned|studied|open|what\s+did|how\s+many|what\s+is\s+(?!your\s+name))\b/i.test(normalizedLower))
+  ) {
     return 'general_conversation';
   }
 
@@ -233,17 +244,17 @@ export function classifyIntent(
   }
 
   // Explicit web/internet research requests
-  if (/\b(search\s+(?:the\s+)?(?:web|internet|online)|latest\s+(?:news|developments|trends|hackathons|models|releases)|look\s+up\s+online|tell\s+me\s+something\s+interesting\s+about)\b/i.test(normalizedLower)) {
+  if (/\b(search\s+(?:the\s+)?(?:web|internet|online)|latest\s+(?:news|developments|trends|hackathons|models|releases|papers|research)|look\s+up\s+online|tell\s+me\s+something\s+interesting\s+about)\b/i.test(normalizedLower)) {
     return 'internet_research';
   }
 
-  // General knowledge questions (NO personal words like "my", "i ", "today", "yesterday")
-  const mentionsPersonal = /\b(i|my|me|mine|today|yesterday|tomorrow|ivala|ninna|repu|workspace|schedule|tasks?|projects?|courses?|goals?|hackathons?|workshops?|streak)\b/i.test(
+  // General knowledge questions (exclude personal or assistant-directed pronouns like "you", "me", "my")
+  const mentionsPersonalOrAssistant = /\b(i|my|me|mine|you|your|yourself|today|yesterday|tomorrow|ivala|ninna|repu|workspace|schedule|tasks?|projects?|courses?|goals?|hackathons?|workshops?|streak)\b/i.test(
     normalizedLower
   );
   if (
-    !mentionsPersonal &&
-    /\b(what\s+is|who\s+is|why\s+is|how\s+does|explain|define|difference\s+between|compare|vs|versus|tell\s+me\s+about|how\s+do\s+i\s+understand)\b/i.test(
+    !mentionsPersonalOrAssistant &&
+    /\b(what\s+is|who\s+is|why\s+is|how\s+does|explain|define|difference\s+between|compare|vs|versus|tell\s+me\s+about)\b/i.test(
       normalizedLower
     )
   ) {

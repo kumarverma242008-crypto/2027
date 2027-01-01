@@ -40,10 +40,50 @@ export function createApp() {
 
   app.use(
     helmet({
-      contentSecurityPolicy: false,
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'"],
+          imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+          fontSrc: ["'self'", 'data:'],
+          connectSrc: ["'self'"],
+          objectSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+          baseUri: ["'self'"],
+          formAction: ["'self'"],
+        },
+      },
       referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
     })
   );
+
+  // Lightweight built-in rate limiter (zero paid deps) for auth & AI endpoints
+  const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+  const createRateLimiter = (scope: string, maxReq: number, windowMs = 60_000) => {
+    return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (process.env.NODE_ENV === 'test') return next();
+      const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+      const key = `${scope}:${ip}`;
+      const now = Date.now();
+      const bucket = rateBuckets.get(key);
+      if (!bucket || now > bucket.resetAt) {
+        rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+        if (rateBuckets.size > 500) {
+          for (const [k, v] of rateBuckets.entries()) {
+            if (now > v.resetAt) rateBuckets.delete(k);
+          }
+        }
+        return next();
+      }
+      bucket.count += 1;
+      if (bucket.count > maxReq) {
+        res.status(429).json({ error: 'Too many requests. Please pause a moment and try again.' });
+        return;
+      }
+      next();
+    };
+  };
 
   const allowedOrigins = getAllowedOrigins();
   app.use(
@@ -88,14 +128,14 @@ export function createApp() {
     });
   });
 
-  app.use('/api/auth', authRoutes);
+  app.use('/api/auth', createRateLimiter('auth', 40), authRoutes);
   app.use('/api/dashboard', dashboardRoutes);
   app.use('/api/learning', learningRoutes);
   app.use('/api/workspace', workspaceRoutes);
   app.use('/api/career-crm', careerCrmRoutes);
   app.use('/api/reviews', reviewsRoutes);
-  app.use('/api/mentor', mentorRoutes);
-  app.use('/api/agent', agentRoutes);
+  app.use('/api/mentor', createRateLimiter('mentor', 60), mentorRoutes);
+  app.use('/api/agent', createRateLimiter('agent', 60), agentRoutes);
   app.use('/api/profile', profileRoutes);
   app.use('/api/digests', digestRoutes);
   app.use('/api/public', publicProfileRouter);
