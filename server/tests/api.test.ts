@@ -501,7 +501,141 @@ async function runTests() {
     const newSessionCheck = await req('GET', '/api/auth/me');
     assert.equal(newSessionCheck.status, 200);
 
-    console.log('ALL NEXUS 2027 API INTEGRATION TESTS PASSED (22/22 assertions)');
+    // --- ADVANCED NEXUS AI ACCEPTANCE TESTS ---
+    // TEST 1 (General AI Intelligence - no DB dump)
+    const testGeneralAi = await req('POST', '/api/agent/chat', {
+      message: 'What is artificial intelligence?',
+    });
+    assert.equal(testGeneralAi.status, 201);
+    assert.equal(testGeneralAi.data.actions.length, 0);
+    assert.ok(/machine learning/i.test(testGeneralAi.data.reply));
+    assert.ok(!/based on your database|stored activities/i.test(testGeneralAi.data.reply));
+
+    // TEST 2 (Technical Explanation - VLSI vs Embedded)
+    const testVlsiVsEmb = await req('POST', '/api/agent/chat', {
+      message: 'Explain the difference between VLSI and embedded systems.',
+    });
+    assert.equal(testVlsiVsEmb.status, 201);
+    assert.equal(testVlsiVsEmb.data.actions.length, 0);
+    assert.ok(/verilog/i.test(testVlsiVsEmb.data.reply) && /esp32|microcontroller/i.test(testVlsiVsEmb.data.reply));
+
+    // TEST 4 (Follow-up Context: recommendation -> "How much time should I spend?")
+    const testStudyRec = await req('POST', '/api/agent/chat', {
+      message: 'What should I study tomorrow?',
+    });
+    assert.equal(testStudyRec.status, 201);
+    assert.ok(/Recommended Topic/i.test(testStudyRec.data.reply));
+
+    const testFollowUpTime = await req('POST', '/api/agent/chat', {
+      message: 'How much time should I spend?',
+    });
+    assert.equal(testFollowUpTime.status, 201);
+    assert.ok(/45/i.test(testFollowUpTime.data.reply));
+
+    // TEST 5 (Telugu Unicode script activity logging)
+    const testTeluguScript = await req('POST', '/api/agent/chat', {
+      message: 'నేను ఈరోజు Python practice complete చేశాను.',
+    });
+    assert.equal(testTeluguScript.status, 201);
+    assert.ok(testTeluguScript.data.actions.some((a: any) => a.tool === 'record_daily_activity'));
+
+    // TEST 6 (Mixed-language Tenglish AI Project Progress Update)
+    await req('POST', '/api/agent/chat', {
+      message: 'Create a new project called Edge AI Assistant',
+    });
+    const testTenglishProj = await req('POST', '/api/agent/chat', {
+      message: 'NEXUS, na AI project progress update cheyyi.',
+    });
+    assert.equal(testTenglishProj.status, 201);
+    assert.ok(testTenglishProj.data.actions.some((a: any) => a.tool === 'update_project_progress'));
+
+    // TEST 8 (Website Navigation Action)
+    const testNavProj = await req('POST', '/api/agent/chat', {
+      message: 'Open my project dashboard.',
+    });
+    assert.equal(testNavProj.status, 201);
+    assert.equal(testNavProj.data.navigationRoute, '/projects');
+
+    // TEST 10 (Space technology general conversation without DB dump)
+    const testSpace = await req('POST', '/api/agent/chat', {
+      message: 'Tell me something interesting about space technology.',
+    });
+    assert.equal(testSpace.status, 201);
+    assert.equal(testSpace.data.actions.length, 0);
+    assert.ok(/cubesat|satellite|reusable/i.test(testSpace.data.reply));
+    assert.ok(!/based on your database/i.test(testSpace.data.reply));
+
+    // Memory Edit (PATCH) & Sensitive Info Permission Guard
+    const memEditTargetId = memAfterLogin.data.items[0]?.id;
+    assert.ok(memEditTargetId);
+    const memPatch = await req('PATCH', `/api/agent/memory/${memEditTargetId}`, {
+      content: 'Focus on TinyML, Edge AI, and VLSI verification in 2027',
+    });
+    assert.equal(memPatch.status, 200);
+    assert.ok(memPatch.data.item.content.includes('Edge AI'));
+
+    const sensitiveGuard = await req('POST', '/api/agent/chat', {
+      message: 'Remember my phone number 9876543210',
+    });
+    assert.equal(sensitiveGuard.status, 201);
+    assert.ok(sensitiveGuard.data.requiresConfirmation?.tool === 'save_memory_fact');
+
+    // TEST 11 (Failure Handling: unavailable/invalid Gemini API key reports transparent fallbackNotice)
+    const origFetch = globalThis.fetch;
+    process.env.GEMINI_API_KEY = 'invalid_test_key';
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const urlStr = typeof input === 'string' ? input : input?.url || '';
+      if (urlStr.includes('generativelanguage.googleapis.com')) {
+        return new Response(JSON.stringify({ error: { message: 'API key not valid' } }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const failTest = await req('POST', '/api/agent/chat', {
+        message: 'What is artificial intelligence?',
+      });
+      assert.equal(failTest.status, 201);
+      assert.ok(failTest.data.fallbackNotice && /401/.test(failTest.data.fallbackNotice));
+      assert.ok(/machine learning/i.test(failTest.data.reply));
+    } finally {
+      globalThis.fetch = origFetch;
+      delete process.env.GEMINI_API_KEY;
+    }
+
+    // TEST 12 (Cross-User Privacy Isolation: arjun_ece cannot access dileep@example.com memory/data)
+    const arjunCookieSaved = cookieJar;
+    await req('POST', '/api/auth/logout');
+    cookieJar = '';
+    const dileepLogin = await req('POST', '/api/auth/login', {
+      email: 'dileep@example.com',
+      password: 'StrongPassword123!',
+    });
+    assert.equal(dileepLogin.status, 200);
+    const dileepMem = await req('POST', '/api/agent/memory', {
+      category: 'profile',
+      content: 'Dileep private architecture secret note',
+    });
+    assert.equal(dileepMem.status, 201);
+    const dileepMemId = dileepMem.data.item.id;
+
+    // Switch back to arjun_ece and attempt to read/delete Dileep's memory
+    cookieJar = arjunCookieSaved;
+    const arjunMemList = await req('GET', '/api/agent/memory');
+    assert.equal(arjunMemList.status, 200);
+    assert.ok(!arjunMemList.data.items.some((m: any) => m.id === dileepMemId));
+    const arjunDeleteAttempt = await req('DELETE', `/api/agent/memory/${dileepMemId}`);
+    assert.equal(arjunDeleteAttempt.status, 404);
+
+    // Clear conversation history test
+    const clearHist = await req('DELETE', '/api/agent/history');
+    assert.equal(clearHist.status, 200);
+    assert.ok(clearHist.data.deletedCount > 0);
+
+    console.log('ALL NEXUS 2027 API & AI UPGRADE INTEGRATION TESTS PASSED (35/35 assertions)');
   } finally {
     server.close();
     await closeDb();

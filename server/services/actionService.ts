@@ -3,6 +3,7 @@ import { generateId } from '../utils/crypto.js';
 import { evaluateAchievements } from './achievements.js';
 import { computeUserAnalytics } from './analytics.js';
 import { saveMemoryFact } from './memoryService.js';
+import { fetchFreeWebResearch } from './knowledgeService.js';
 
 export interface ExecutedAgentAction {
   tool: string;
@@ -25,6 +26,10 @@ export interface ToolExecutionOutcome {
 
 export function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+export function yesterdayIso(): string {
+  return new Date(Date.now() - 86400000).toISOString().slice(0, 10);
 }
 
 export function tomorrowIso(): string {
@@ -337,6 +342,77 @@ export async function executeAgentTool(
           tool: 'complete_task',
           label: `Completed Task: ${task.title}`,
           detail: 'Verified complete in database',
+          route: '/goals',
+          recordId: task.id,
+        },
+      };
+    }
+
+    case 'update_task': {
+      const query = String(args.title || args.target_title || '').trim().toLowerCase();
+      if (!query) return { result: { error: 'Current task title is required' } };
+      const task = await dbGet<any>(
+        `SELECT * FROM tasks WHERE user_id = ? AND LOWER(title) LIKE ? ORDER BY completed ASC, updated_at DESC LIMIT 1`,
+        [userId, `%${query}%`]
+      );
+      if (!task) return { result: { error: `No task matching "${args.title || args.target_title}" found` } };
+
+      const nextTitle = args.new_title ? String(args.new_title).trim().slice(0, 200) : task.title;
+      const nextDueDate =
+        args.when === 'tomorrow'
+          ? tomorrowIso()
+          : args.when === 'today'
+          ? todayIso()
+          : args.due_date
+          ? String(args.due_date).slice(0, 10)
+          : task.due_date;
+      const nextPriority = ['low', 'medium', 'high', 'urgent'].includes(args.priority) ? args.priority : task.priority;
+      const scheduledToday = nextDueDate === todayIso() ? 1 : 0;
+
+      await dbRun(
+        `UPDATE tasks SET title = ?, due_date = ?, priority = ?, scheduled_for_today = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+        [nextTitle, nextDueDate, nextPriority, scheduledToday, nowStr, task.id, userId]
+      );
+      return {
+        result: { ok: true, id: task.id, title: nextTitle, due_date: nextDueDate, priority: nextPriority },
+        action: {
+          tool: 'update_task',
+          label: `Updated Task: ${nextTitle}`,
+          detail: `Due: ${nextDueDate || 'unscheduled'} · Priority: ${nextPriority}`,
+          route: '/goals',
+          recordId: task.id,
+        },
+      };
+    }
+
+    case 'delete_task': {
+      const query = String(args.title || '').trim().toLowerCase();
+      if (!query) return { result: { error: 'Task title is required to delete' } };
+      const task = await dbGet<{ id: string; title: string }>(
+        `SELECT id, title FROM tasks WHERE user_id = ? AND LOWER(title) LIKE ? ORDER BY updated_at DESC LIMIT 1`,
+        [userId, `%${query}%`]
+      );
+      if (!task) return { result: { error: `No task matching "${args.title}" found` } };
+
+      if (!options?.confirmed) {
+        return {
+          result: { id: task.id, title: task.title },
+          requiresConfirmation: {
+            tool: 'delete_task',
+            prompt: `Confirm deleting task "${task.title}"? This action cannot be undone.`,
+            args: { title: task.title },
+          },
+        };
+      }
+
+      const del = await dbRun(`DELETE FROM tasks WHERE id = ? AND user_id = ?`, [task.id, userId]);
+      if (del.changes === 0) return { result: { error: 'Could not delete task' } };
+      return {
+        result: { ok: true, deletedId: task.id, title: task.title },
+        action: {
+          tool: 'delete_task',
+          label: `Deleted Task: ${task.title}`,
+          detail: 'Removed from Goals & Tasks',
           route: '/goals',
           recordId: task.id,
         },
@@ -959,6 +1035,67 @@ export async function executeAgentTool(
           },
         },
       };
+    }
+
+    case 'add_achievement': {
+      const title = String(args.title || '').trim().slice(0, 180);
+      const description = String(args.description || 'Verified milestone recorded via NEXUS AI').trim().slice(0, 500);
+      if (!title) return { result: { error: 'Achievement title is required' } };
+      const badgeKey = `custom_${title.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 48)}`;
+      const existing = await dbGet<{ id: string }>(
+        `SELECT id FROM achievements WHERE user_id = ? AND (badge_key = ? OR LOWER(title) = LOWER(?)) LIMIT 1`,
+        [userId, badgeKey, title]
+      );
+      if (existing) {
+        return { result: { ok: true, duplicatePrevented: true, id: existing.id, title } };
+      }
+      const id = generateId();
+      await dbRun(
+        `INSERT INTO achievements (id, user_id, badge_key, title, description, category, criteria_met, earned_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [id, userId, badgeKey, title, description, String(args.category || 'milestone'), 'User milestone confirmed', nowStr]
+      );
+      return {
+        result: { ok: true, id, title },
+        action: {
+          tool: 'add_achievement',
+          label: `Recorded Achievement: ${title}`,
+          detail: description.slice(0, 80),
+          route: '/analytics',
+          recordId: id,
+        },
+      };
+    }
+
+    case 'retrieve_career_progress': {
+      const [applications, contacts, profile] = await Promise.all([
+        dbAll<any>(
+          `SELECT company, job_title, opportunity_type, domain, status, application_date, deadline, interview_date FROM career_applications WHERE user_id = ? ORDER BY updated_at DESC LIMIT 15`,
+          [userId]
+        ),
+        dbAll<any>(
+          `SELECT name, designation, company, stage, follow_up_date FROM contacts WHERE user_id = ? ORDER BY updated_at DESC LIMIT 10`,
+          [userId]
+        ),
+        dbGet<any>(`SELECT career_vision, resume_version, linkedin_url FROM profiles WHERE user_id = ?`, [userId]),
+      ]);
+      return {
+        result: {
+          careerVision: profile?.career_vision || '',
+          resumeVersion: profile?.resume_version || '',
+          applicationsCount: applications.length,
+          applications,
+          contactsCount: contacts.length,
+          contacts,
+        },
+      };
+    }
+
+    case 'web_research': {
+      const query = String(args.query || '').trim();
+      if (!query) return { result: { error: 'Search query is required' } };
+      const research = await fetchFreeWebResearch(query);
+      return { result: research };
     }
 
     case 'navigate_to_dashboard': {

@@ -5,7 +5,7 @@ export interface SpeechRecognitionCallbacks {
   onFinal?: (transcript: string) => void;
   onAudioLevel?: (level: number) => void;
   onError?: (errorMessage: string) => void;
-  onEnd?: () => void;
+  onEnd?: (resolvedTranscript: string) => void;
 }
 
 export interface SpeechCapabilities {
@@ -28,6 +28,7 @@ export function getSpeechCapabilities(): SpeechCapabilities {
 
 export function stripMarkdownForSpeech(text: string): string {
   return text
+    .replace(/https?:\/\/\S+/g, '')
     .replace(/###\s*/g, '')
     .replace(/\*\*(.*?)\*\*/g, '$1')
     .replace(/_(.*?)_/g, '$1')
@@ -36,21 +37,66 @@ export function stripMarkdownForSpeech(text: string): string {
     .replace(/→/g, 'to')
     .replace(/\n{2,}/g, '. ')
     .replace(/\n/g, ', ')
+    .replace(/\s+/g, ' ')
     .trim();
 }
 
 export function mapLanguageToBcp47(lang: SpeechLangSetting): string {
   if (lang === 'te') return 'te-IN';
-  // en-IN recognizes Indian English and romanized Telugu-English code-switching very accurately
+  // en-IN provides optimal recognition for Indian English and romanized Telugu-English mixed speech
   return 'en-IN';
+}
+
+function splitSpeechChunks(text: string, maxLen = 190): string[] {
+  const sentences = text.split(/(?<=[.!?।])\s+/);
+  const chunks: string[] = [];
+  let buf = '';
+  for (const s of sentences) {
+    const trimmed = s.trim();
+    if (!trimmed) continue;
+    if ((buf + ' ' + trimmed).trim().length <= maxLen) {
+      buf = (buf + ' ' + trimmed).trim();
+    } else {
+      if (buf) chunks.push(buf);
+      if (trimmed.length <= maxLen) {
+        buf = trimmed;
+      } else {
+        const words = trimmed.split(/\s+/);
+        let wordBuf = '';
+        for (const w of words) {
+          if ((wordBuf + ' ' + w).trim().length <= maxLen) {
+            wordBuf = (wordBuf + ' ' + w).trim();
+          } else {
+            if (wordBuf) chunks.push(wordBuf);
+            wordBuf = w;
+          }
+        }
+        buf = wordBuf;
+      }
+    }
+  }
+  if (buf) chunks.push(buf);
+  return chunks;
 }
 
 export class ModularSpeechEngine {
   private recognition: any = null;
-  private audioCtx: AudioContext | null = null;
-  private mediaStream: MediaStream | null = null;
-  private rafId: number | null = null;
+  private pulseTimer: ReturnType<typeof setInterval> | null = null;
   private active = false;
+  private speechSessionId = 0;
+  private voicesLoaded = false;
+
+  private preloadVoices(): SpeechSynthesisVoice[] {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
+    const list = window.speechSynthesis.getVoices();
+    if (list.length > 0) this.voicesLoaded = true;
+    if (!this.voicesLoaded && 'onvoiceschanged' in window.speechSynthesis) {
+      window.speechSynthesis.onvoiceschanged = () => {
+        this.voicesLoaded = true;
+      };
+    }
+    return list;
+  }
 
   startListening(lang: SpeechLangSetting, callbacks: SpeechRecognitionCallbacks): boolean {
     this.stopListening();
@@ -66,7 +112,7 @@ export class ModularSpeechEngine {
       return false;
     }
 
-    // Interrupt any currently playing TTS immediately
+    // Stop any active TTS immediately to prevent echo/feedback loops
     this.stopSpeaking();
 
     try {
@@ -78,25 +124,38 @@ export class ModularSpeechEngine {
       this.active = true;
       this.recognition = rec;
 
-      let finalCaptured = '';
+      const finalSegments: string[] = [];
+      let latestInterim = '';
+      let lastSpeechActivity = Date.now();
+      let settled = false;
 
-      rec.onstart = () => {
-        // Start optional waveform analyser only after SpeechRecognition acquires the mic cleanly
-        void this.startMicWaveform(callbacks.onAudioLevel);
-      };
+      // Single-stream visual energy cadence (avoids double-mic lock contention with getUserMedia!)
+      this.pulseTimer = setInterval(() => {
+        if (!this.active) return;
+        const recentSpeech = Date.now() - lastSpeechActivity < 650;
+        const simulatedLevel = recentSpeech ? 0.45 + Math.random() * 0.45 : 0.12 + Math.random() * 0.14;
+        callbacks.onAudioLevel?.(simulatedLevel);
+      }, 140);
 
       rec.onresult = (event: any) => {
+        lastSpeechActivity = Date.now();
         let interim = '';
         for (let i = event.resultIndex; i < event.results.length; i++) {
-          const piece = event.results[i][0]?.transcript || '';
+          const piece = (event.results[i][0]?.transcript || '').trim();
+          if (!piece) continue;
           if (event.results[i].isFinal) {
-            finalCaptured += (finalCaptured ? ' ' : '') + piece;
+            if (finalSegments[finalSegments.length - 1]?.toLowerCase() !== piece.toLowerCase()) {
+              finalSegments.push(piece);
+            }
           } else {
-            interim += piece;
+            interim += (interim ? ' ' : '') + piece;
           }
         }
-        if (interim.trim()) callbacks.onInterim?.(interim.trim());
-        if (finalCaptured.trim()) callbacks.onFinal?.(finalCaptured.trim());
+        latestInterim = interim.trim();
+        const combined = [...finalSegments, latestInterim].filter(Boolean).join(' ').trim();
+        if (combined) callbacks.onInterim?.(combined);
+        const finalized = finalSegments.join(' ').trim();
+        if (finalized) callbacks.onFinal?.(finalized);
       };
 
       rec.onerror = (event: any) => {
@@ -106,24 +165,29 @@ export class ModularSpeechEngine {
             'Microphone access is blocked by your browser. Click the site settings/lock icon next to the URL, allow Microphone, and try again — or use text input.'
           );
         } else if (code === 'no-speech') {
-          callbacks.onError?.('No speech detected. Please speak closer to the mic or type your message.');
+          callbacks.onError?.('No speech detected. Speak clearly after tapping the mic, or type your message.');
         } else if (code === 'audio-capture') {
-          callbacks.onError?.('No working microphone found. You can continue seamlessly via text.');
+          callbacks.onError?.('No active microphone found or another app is using it. You can continue seamlessly via text.');
+        } else if (code === 'network') {
+          callbacks.onError?.('Speech recognition service temporarily unavailable. Please type your message below.');
         } else if (code !== 'aborted') {
-          callbacks.onError?.(`Voice input error (${code}). Falling back to text mode.`);
+          callbacks.onError?.(`Voice input issue (${code}). Please type below or retry.`);
         }
       };
 
       rec.onend = () => {
-        this.cleanupAudioAnalyser();
+        if (settled) return;
+        settled = true;
+        this.cleanupPulse();
         this.active = false;
-        callbacks.onEnd?.();
+        const resolved = (finalSegments.join(' ').trim() || latestInterim).replace(/\s+/g, ' ').trim();
+        callbacks.onEnd?.(resolved.length >= 2 ? resolved : '');
       };
 
       rec.start();
       return true;
     } catch (err: any) {
-      this.cleanupAudioAnalyser();
+      this.cleanupPulse();
       callbacks.onError?.(err?.message || 'Unable to activate microphone.');
       return false;
     }
@@ -139,53 +203,13 @@ export class ModularSpeechEngine {
       }
       this.recognition = null;
     }
-    this.cleanupAudioAnalyser();
+    this.cleanupPulse();
   }
 
-  private async startMicWaveform(onLevel?: (level: number) => void): Promise<void> {
-    if (!onLevel || !navigator?.mediaDevices?.getUserMedia) return;
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (!this.active) {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
-      this.mediaStream = stream;
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      this.audioCtx = ctx;
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 64;
-      src.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
-
-      const tick = () => {
-        if (!this.active) return;
-        analyser.getByteFrequencyData(data);
-        const avg = data.reduce((a, b) => a + b, 0) / (data.length || 1);
-        onLevel(Math.min(1, avg / 90));
-        this.rafId = requestAnimationFrame(tick);
-      };
-      tick();
-    } catch {
-      // Optional visual analyser; Web Speech API can continue without crashing
-    }
-  }
-
-  private cleanupAudioAnalyser(): void {
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
-    if (this.mediaStream) {
-      this.mediaStream.getTracks().forEach((t) => t.stop());
-      this.mediaStream = null;
-    }
-    if (this.audioCtx) {
-      this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
+  private cleanupPulse(): void {
+    if (this.pulseTimer !== null) {
+      clearInterval(this.pulseTimer);
+      this.pulseTimer = null;
     }
   }
 
@@ -206,26 +230,58 @@ export class ModularSpeechEngine {
       return false;
     }
 
+    const sessionId = ++this.speechSessionId;
+    const chunks = splitSpeechChunks(spokenText.slice(0, 1400));
+    if (chunks.length === 0) {
+      callbacks?.onEnd?.();
+      return false;
+    }
+
     try {
-      const utter = new SpeechSynthesisUtterance(spokenText.slice(0, 1200));
       const hasTeluguScript = /[\u0C00-\u0C7F]/.test(spokenText);
       const targetLang = hasTeluguScript || lang === 'te' ? 'te-IN' : 'en-IN';
-      utter.lang = targetLang;
-      utter.rate = 1.02;
-      utter.pitch = 1.0;
-
-      const voices = window.speechSynthesis.getVoices();
+      const voices = this.preloadVoices();
       const matchedVoice =
         voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
         voices.find((v) => v.lang.toLowerCase().startsWith(targetLang.slice(0, 2))) ||
         voices.find((v) => v.lang.toLowerCase().startsWith('en'));
-      if (matchedVoice) utter.voice = matchedVoice;
 
-      utter.onstart = () => callbacks?.onStart?.();
-      utter.onend = () => callbacks?.onEnd?.();
-      utter.onerror = () => callbacks?.onError?.();
+      let idx = 0;
+      let startedOnce = false;
 
-      window.speechSynthesis.speak(utter);
+      const speakNext = () => {
+        if (sessionId !== this.speechSessionId) return;
+        if (idx >= chunks.length) {
+          callbacks?.onEnd?.();
+          return;
+        }
+        const utter = new SpeechSynthesisUtterance(chunks[idx]);
+        utter.lang = targetLang;
+        utter.rate = 1.02;
+        utter.pitch = 1.0;
+        if (matchedVoice) utter.voice = matchedVoice;
+
+        utter.onstart = () => {
+          if (sessionId === this.speechSessionId && !startedOnce) {
+            startedOnce = true;
+            callbacks?.onStart?.();
+          }
+        };
+        utter.onend = () => {
+          if (sessionId !== this.speechSessionId) return;
+          idx += 1;
+          speakNext();
+        };
+        utter.onerror = () => {
+          if (sessionId === this.speechSessionId) {
+            callbacks?.onError?.();
+          }
+        };
+
+        window.speechSynthesis.speak(utter);
+      };
+
+      speakNext();
       return true;
     } catch {
       callbacks?.onError?.();
@@ -234,6 +290,7 @@ export class ModularSpeechEngine {
   }
 
   stopSpeaking(): void {
+    this.speechSessionId += 1;
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();

@@ -294,7 +294,7 @@ async function generateEveningAnalysis(input: {
   ].join('\n');
 
   const llm = await generateFreeLlmText({ userMessage: prompt, temperature: 0.5, maxTokens: 350 });
-  if (llm) {
+  if (llm?.ok && llm.text) {
     const lines = llm.text
       .split('\n')
       .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())

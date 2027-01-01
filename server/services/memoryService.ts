@@ -101,9 +101,72 @@ export async function listMemoryItems(userId: string, category?: MemoryCategory)
   return rows.map(hydrateMemory);
 }
 
+export async function updateMemoryItem(
+  userId: string,
+  id: string,
+  updates: { content?: string; category?: MemoryCategory; pinned?: boolean }
+): Promise<AgentMemoryRecord | null> {
+  const existing = await dbGet<any>(`SELECT * FROM agent_memory WHERE id = ? AND user_id = ?`, [id, userId]);
+  if (!existing) return null;
+  const nextContent = typeof updates.content === 'string' && updates.content.trim()
+    ? updates.content.trim().slice(0, 600)
+    : existing.content;
+  const nextCategory = updates.category && ['profile', 'activity', 'conversation'].includes(updates.category)
+    ? updates.category
+    : existing.category;
+  const nextPinned = typeof updates.pinned === 'boolean' ? (updates.pinned ? 1 : 0) : existing.pinned;
+  const nowStr = new Date().toISOString();
+
+  await dbRun(
+    `UPDATE agent_memory SET content = ?, category = ?, pinned = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+    [nextContent, nextCategory, nextPinned, nowStr, id, userId]
+  );
+  const updated = await dbGet<any>(`SELECT * FROM agent_memory WHERE id = ?`, [id]);
+  return updated ? hydrateMemory(updated) : null;
+}
+
 export async function deleteMemoryItem(userId: string, id: string): Promise<boolean> {
   const r = await dbRun(`DELETE FROM agent_memory WHERE id = ? AND user_id = ?`, [id, userId]);
   return r.changes > 0;
+}
+
+export async function clearQuickAgentHistory(userId: string): Promise<number> {
+  const convo = await dbGet<{ id: string }>(
+    `SELECT id FROM mentor_conversations WHERE user_id = ? AND title = 'NEXUS Quick Agent' LIMIT 1`,
+    [userId]
+  );
+  if (!convo) return 0;
+  const res = await dbRun(`DELETE FROM mentor_messages WHERE conversation_id = ? AND user_id = ?`, [
+    convo.id,
+    userId,
+  ]);
+  await dbRun(`UPDATE mentor_conversations SET summary = '', updated_at = ? WHERE id = ?`, [
+    new Date().toISOString(),
+    convo.id,
+  ]);
+  return res.changes;
+}
+
+export function extractAutoMemoryFacts(userMessage: string): { category: MemoryCategory; content: string; memoryKey: string }[] {
+  const facts: { category: MemoryCategory; content: string; memoryKey: string }[] = [];
+  const trimmed = userMessage.trim();
+  const prefMatch = trimmed.match(/(?:i\s+prefer|my\s+learning\s+preference\s+is|i\s+learn\s+best\s+(?:by|when|with))\s+([^.\n!?]{6,160})/i);
+  if (prefMatch) {
+    facts.push({
+      category: 'profile',
+      memoryKey: 'learning_preference',
+      content: `Learning preference: ${prefMatch[0].trim()}`,
+    });
+  }
+  const goalMatch = trimmed.match(/(?:my\s+(?:main|primary|long-term|2027)?\s*goal\s+is\s+(?:to\s+)?|i\s+want\s+to\s+become\s+(?:a|an)\s+)([^.\n!?]{6,160})/i);
+  if (goalMatch) {
+    facts.push({
+      category: 'profile',
+      memoryKey: 'career_ambition',
+      content: `Goal / Ambition: ${goalMatch[0].trim()}`,
+    });
+  }
+  return facts;
 }
 
 export async function retrieveRelevantMemory(userId: string, query: string): Promise<RetrievedMemoryBundle> {

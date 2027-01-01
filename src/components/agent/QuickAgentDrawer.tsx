@@ -13,6 +13,8 @@ import {
   Square,
   Globe,
   Maximize2,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import type { AgentAction, AgentConfirmationPayload } from '../../types/nexus';
@@ -101,7 +103,10 @@ export function QuickAgentDrawer({
   const [voiceError, setVoiceError] = useState('');
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [voiceReplyEnabled, setVoiceReplyEnabled] = useState(true);
   const endRef = useRef<HTMLDivElement>(null);
+  const inFlightRef = useRef(false);
+  const lastVoiceRef = useRef<{ text: string; ts: number }>({ text: '', ts: 0 });
 
   useEffect(() => {
     if (!open) return;
@@ -127,10 +132,22 @@ export function QuickAgentDrawer({
 
   const dispatchChat = async (
     text: string,
-    confirmedAction?: { tool: string; args?: Record<string, any> }
+    confirmedAction?: { tool: string; args?: Record<string, any> },
+    fromVoice?: boolean
   ) => {
     const clean = text.trim();
     if (!clean && !confirmedAction) return;
+    if (inFlightRef.current) return;
+
+    if (fromVoice && clean) {
+      const nowTs = Date.now();
+      if (lastVoiceRef.current.text === clean.toLowerCase() && nowTs - lastVoiceRef.current.ts < 2500) {
+        return;
+      }
+      lastVoiceRef.current = { text: clean.toLowerCase(), ts: nowTs };
+    }
+
+    inFlightRef.current = true;
     setVoiceError('');
     speechEngine.stopSpeaking();
 
@@ -147,11 +164,14 @@ export function QuickAgentDrawer({
         actions: AgentAction[];
         navigationRoute?: string;
         requiresConfirmation?: AgentConfirmationPayload;
+        fallbackNotice?: string;
       }>('/api/agent/chat', {
         message: clean,
         language,
         confirmedAction,
       });
+
+      if (res.fallbackNotice) setVoiceError(res.fallbackNotice);
 
       if (res.actions && res.actions.length > 0) {
         setAgentState('EXECUTING');
@@ -176,7 +196,7 @@ export function QuickAgentDrawer({
         }, 550);
       }
 
-      if (!res.navigationRoute) {
+      if (voiceReplyEnabled && !res.navigationRoute) {
         setAgentState('SPEAKING');
         const spoken = speechEngine.speak(res.reply, (res.language as SpeechLangSetting) || language, {
           onStart: () => setAgentState('SPEAKING'),
@@ -194,42 +214,39 @@ export function QuickAgentDrawer({
         ...prev,
         { id: `e-${Date.now()}`, role: 'assistant', content: err.message || 'Could not process request.' },
       ]);
+    } finally {
+      inFlightRef.current = false;
     }
   };
 
   const toggleMic = () => {
     if (agentState === 'LISTENING') {
       speechEngine.stopListening();
-      setAgentState('IDLE');
+      setAgentState('PROCESSING');
       setAudioLevel(0);
-      setInterimText('');
       return;
     }
 
     setVoiceError('');
     setInterimText('');
-    let captured = '';
 
     const started = speechEngine.startListening(language, {
       onInterim: (t) => setInterimText(t),
-      onFinal: (t) => {
-        captured = t;
-        setInterimText(t);
-      },
+      onFinal: (t) => setInterimText(t),
       onAudioLevel: (lvl) => setAudioLevel(lvl),
       onError: (msg) => {
         setVoiceError(msg);
         setAgentState('ERROR');
         setAudioLevel(0);
       },
-      onEnd: () => {
+      onEnd: (resolvedTranscript) => {
         setAudioLevel(0);
-        const text = captured.trim();
         setInterimText('');
-        if (text) {
-          void dispatchChat(text);
+        if (resolvedTranscript) {
+          setAgentState('PROCESSING');
+          void dispatchChat(resolvedTranscript, undefined, true);
         } else {
-          setAgentState((p) => (p === 'LISTENING' ? 'IDLE' : p));
+          setAgentState((p) => (p === 'LISTENING' || p === 'PROCESSING' ? 'IDLE' : p));
         }
       },
     });
@@ -253,6 +270,17 @@ export function QuickAgentDrawer({
             </div>
           </div>
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                if (voiceReplyEnabled) speechEngine.stopSpeaking();
+                setVoiceReplyEnabled((v) => !v);
+              }}
+              title={voiceReplyEnabled ? 'Mute voice replies' : 'Enable voice replies'}
+              className="p-1.5 rounded-lg text-slate-500 hover:text-cyan-500"
+            >
+              {voiceReplyEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            </button>
             <button
               type="button"
               onClick={() => {

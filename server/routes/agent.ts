@@ -6,11 +6,13 @@ import { generateId } from '../utils/crypto.js';
 import { runAgentTurn } from '../services/aiAgent.js';
 import { computeUserAnalytics } from '../services/analytics.js';
 import {
+  clearQuickAgentHistory,
   deleteMemoryItem,
   getProactiveInsights,
   listMemoryItems,
   retrieveRelevantMemory,
   saveMemoryFact,
+  updateMemoryItem,
   type MemoryCategory,
 } from '../services/memoryService.js';
 import type { MentorMode } from '../services/aiMentor.js';
@@ -171,8 +173,13 @@ router.post('/chat', async (req: AuthenticatedRequest, res, next) => {
       ]
     );
 
-    await dbRun(`UPDATE mentor_conversations SET summary = ?, updated_at = ? WHERE id = ?`, [
-      userTextToStore.slice(0, 120),
+    const convoTitle = convo.title && convo.title !== 'NEXUS Quick Agent' ? convo.title : 'NEXUS Quick Agent';
+    const topicSummary = `${result.intentCategory}: ${userTextToStore.slice(0, 90)}${
+      result.actions.length > 0 ? ` [${result.actions.map((a) => a.label).slice(0, 2).join(', ')}]` : ''
+    }`;
+    await dbRun(`UPDATE mentor_conversations SET title = ?, summary = ?, updated_at = ? WHERE id = ?`, [
+      convoTitle,
+      topicSummary.slice(0, 180),
       replyNow,
       convo.id,
     ]);
@@ -181,12 +188,14 @@ router.post('/chat', async (req: AuthenticatedRequest, res, next) => {
       conversationId: convo.id,
       reply: result.reply,
       language: result.language,
+      intentCategory: result.intentCategory,
       actions: result.actions,
       navigationRoute: result.navigationRoute,
       requiresConfirmation: result.requiresConfirmation,
       proactiveSuggestions: result.proactiveSuggestions,
       memoryUsed: result.memoryUsed,
       providerUsed: result.providerUsed,
+      fallbackNotice: result.fallbackNotice,
     });
   } catch (err) {
     next(err);
@@ -245,6 +254,29 @@ router.post('/memory', async (req: AuthenticatedRequest, res, next) => {
   }
 });
 
+router.patch('/memory/:id', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const schema = z.object({
+      category: z.enum(['profile', 'activity', 'conversation']).optional(),
+      content: z.string().min(2).max(600).optional(),
+      pinned: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid memory update' });
+      return;
+    }
+    const item = await updateMemoryItem(req.user!.id, String(req.params.id), parsed.data);
+    if (!item) {
+      res.status(404).json({ error: 'Memory item not found' });
+      return;
+    }
+    res.json({ item });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.delete('/memory/:id', async (req: AuthenticatedRequest, res, next) => {
   try {
     const ok = await deleteMemoryItem(req.user!.id, String(req.params.id));
@@ -253,6 +285,15 @@ router.delete('/memory/:id', async (req: AuthenticatedRequest, res, next) => {
       return;
     }
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/history', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const deletedCount = await clearQuickAgentHistory(req.user!.id);
+    res.json({ ok: true, deletedCount });
   } catch (err) {
     next(err);
   }

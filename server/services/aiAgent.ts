@@ -1,16 +1,28 @@
-import { MENTOR_MODES, generateMentorReply, getGeminiModelCandidates, type MentorMode } from './aiMentor.js';
+import {
+  MENTOR_MODES,
+  describeProviderFailure,
+  fetchWithTimeoutRetry,
+  generateMentorReply,
+  getGeminiModelCandidates,
+  type MentorMode,
+} from './aiMentor.js';
 import {
   executeAgentTool,
   todayIso,
   tomorrowIso,
+  yesterdayIso,
   type ExecutedAgentAction,
 } from './actionService.js';
 import {
   normalizeBilingualInput,
   sanitizeAgentTextInput,
   type DetectedLanguage,
+  type IntentCategory,
 } from './intentService.js';
+import { answerGeneralQuestionLocally } from './knowledgeService.js';
 import {
+  clearQuickAgentHistory,
+  extractAutoMemoryFacts,
   retrieveRelevantMemory,
   getProactiveInsights,
   saveMemoryFact,
@@ -22,6 +34,7 @@ export type { ExecutedAgentAction };
 export interface AgentTurnResult {
   reply: string;
   language: DetectedLanguage;
+  intentCategory: IntentCategory;
   actions: ExecutedAgentAction[];
   navigationRoute?: string;
   requiresConfirmation?: {
@@ -36,6 +49,7 @@ export interface AgentTurnResult {
     conversationNotesCount: number;
   };
   providerUsed: string;
+  fallbackNotice?: string;
   context: any;
 }
 
@@ -102,6 +116,26 @@ const GEMINI_TOOL_DECLARATIONS = [
   {
     name: 'complete_task',
     description: 'Mark an existing pending task as completed by matching its title.',
+    parameters: { type: 'OBJECT', properties: { title: { type: 'STRING' } }, required: ['title'] },
+  },
+  {
+    name: 'update_task',
+    description: 'Rename, reschedule, or change priority of an existing task.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING' },
+        new_title: { type: 'STRING' },
+        when: { type: 'STRING', enum: ['today', 'tomorrow'] },
+        due_date: { type: 'STRING' },
+        priority: { type: 'STRING', enum: ['low', 'medium', 'high', 'urgent'] },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'delete_task',
+    description: 'Delete an existing task (confirmation-gated).',
     parameters: { type: 'OBJECT', properties: { title: { type: 'STRING' } }, required: ['title'] },
   },
   {
@@ -285,6 +319,25 @@ const GEMINI_TOOL_DECLARATIONS = [
     parameters: { type: 'OBJECT', properties: {} },
   },
   {
+    name: 'add_achievement',
+    description: 'Record a genuine earned milestone or competition achievement.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { title: { type: 'STRING' }, description: { type: 'STRING' }, category: { type: 'STRING' } },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'retrieve_career_progress',
+    description: 'Retrieve internship/job applications, interviews, career vision, and networking contacts.',
+    parameters: { type: 'OBJECT', properties: {} },
+  },
+  {
+    name: 'web_research',
+    description: 'Search free public encyclopedia/web summaries for current technologies, concepts, or developments when external information is needed.',
+    parameters: { type: 'OBJECT', properties: { query: { type: 'STRING' } }, required: ['query'] },
+  },
+  {
     name: 'navigate_to_dashboard',
     description:
       'Navigate the user to an existing dashboard page (valid routes: /, /academy, /ece-lab, /projects, /hackathons, /workshops, /networking, /career, /skills, /goals, /reviews, /analytics, /settings, /mentor, /nexus-ai).',
@@ -337,8 +390,31 @@ export async function runAgentTurn(params: {
     conversationNotesCount: memoryBundle.savedMemoryNotes.conversation.length,
   };
 
-  // Execute explicitly confirmed bulk/sensitive action first
+  // Auto-capture non-sensitive preferences/goals cleanly across turns
+  if (!normalized.sensitiveWarning && !params.confirmedAction?.tool) {
+    for (const fact of extractAutoMemoryFacts(cleanMessage)) {
+      await saveMemoryFact({ userId: params.userId, ...fact, source: 'auto_conversation', pinned: true }).catch(
+        () => {}
+      );
+    }
+  }
+
+  // Execute explicitly confirmed sensitive/destructive action first
   if (params.confirmedAction?.tool) {
+    if (params.confirmedAction.tool === 'clear_conversation_history') {
+      const count = await clearQuickAgentHistory(params.userId);
+      return {
+        reply: `Cleared ${count} previous message(s) from your NEXUS AI conversation history.`,
+        language: normalized.language,
+        intentCategory: 'memory_management',
+        actions: [],
+        proactiveSuggestions,
+        memoryUsed,
+        providerUsed: 'confirmed_action_engine',
+        context: memoryBundle.profileMemory,
+      };
+    }
+
     const exec = await executeAgentTool(params.userId, params.confirmedAction.tool, params.confirmedAction.args || {}, {
       confirmed: true,
     });
@@ -348,10 +424,33 @@ export async function runAgentTurn(params: {
         ? `Confirmed and completed: **${exec.action.label}** — ${exec.action.detail}.`
         : 'Confirmed action processed.',
       language: normalized.language,
+      intentCategory: normalized.intentCategory,
       actions,
       proactiveSuggestions,
       memoryUsed,
       providerUsed: 'confirmed_action_engine',
+      context: memoryBundle.profileMemory,
+    };
+  }
+
+  // Protect sensitive personal info before storing in memory
+  if (
+    normalized.sensitiveWarning &&
+    /\b(remember|save|store|note|gurthupettuko)\b/i.test(cleanMessage)
+  ) {
+    return {
+      reply: `Before saving ${normalized.sensitiveWarning} into your persistent NEXUS memory, please confirm you actually want that stored.`,
+      language: normalized.language,
+      intentCategory: 'memory_management',
+      actions: [],
+      requiresConfirmation: {
+        tool: 'save_memory_fact',
+        prompt: `Save ${normalized.sensitiveWarning} to your private persistent memory?`,
+        args: { category: 'profile', content: cleanMessage.slice(0, 300), pinned: false },
+      },
+      proactiveSuggestions,
+      memoryUsed,
+      providerUsed: 'nexus_privacy_guard',
       context: memoryBundle.profileMemory,
     };
   }
@@ -361,6 +460,7 @@ export async function runAgentTurn(params: {
     return {
       reply: normalized.clarificationPrompt,
       language: normalized.language,
+      intentCategory: normalized.intentCategory,
       actions: [],
       proactiveSuggestions,
       memoryUsed,
@@ -369,6 +469,22 @@ export async function runAgentTurn(params: {
     };
   }
 
+  const PERSONALITY_TONE: Record<IntentCategory, string> = {
+    general_conversation: 'Warm, calm, witty when fitting, naturally conversational without introducing yourself repeatedly.',
+    general_knowledge: 'Clear, educational, engaging, using plain-language analogies and concrete examples. Never mention the user database.',
+    internet_research: 'Objective, concise, distinguishing verified sources from general guidance.',
+    follow_up: 'Context-continuous — resolve pronouns ("it", "that", "this") directly from recent turns without making the user repeat themselves.',
+    personal_retrieval: 'Exact, data-grounded, scannable, reporting only verified numbers from tools.',
+    activity_update: 'Direct, crisp confirmation after tool verification.',
+    task_management: 'Action-oriented, concise confirmation after database write.',
+    learning_progress: 'Supportive, accurate, never overstating partial module completion.',
+    project_management: 'Structured, engineering-minded, action-first.',
+    career_guidance: 'Thoughtful, empathetic, realistic, practical.',
+    technical_mentoring: 'Detailed, step-by-step, bridging AI and ECE theory to hands-on builds.',
+    dashboard_navigation: 'Ultra-concise confirmation as the page opens.',
+    memory_management: 'Transparent and exact — state only memories actually persisted.',
+  };
+
   const langDirective =
     normalized.language === 'te'
       ? 'Respond in clear, natural Telugu (preserving technical terms like Python, AI Agents, VLSI, PCB, Embedded Systems in English).'
@@ -376,22 +492,28 @@ export async function runAgentTurn(params: {
       ? 'Respond naturally in conversational Telugu-English mixed language (or crisp English if clearer), keeping technical terms intact and matching the user tone.'
       : 'Respond in crisp, natural, JARVIS-inspired professional English.';
 
+  const includeFullMemory =
+    normalized.intentCategory !== 'general_knowledge' &&
+    normalized.intentCategory !== 'general_conversation' &&
+    normalized.intentCategory !== 'internet_research';
+
   const systemPrompt = [
-    `You are NEXUS AI — Personal AI Assistant, Learning Mentor, Career Assistant, and Productivity Manager inside NEXUS 2027 (inspired by JARVIS: calm, intelligent, natural, never robotic or repetitive).`,
-    `Active Mentor Mode: ${modeMeta.label} — ${modeMeta.focusPrompt}`,
-    `Today: ${todayIso()} | Tomorrow: ${tomorrowIso()}`,
+    `You are NEXUS AI — Personal AI Assistant, Engineering Mentor, and Productivity Core inside NEXUS 2027.`,
+    `Tone for this turn (${normalized.intentCategory}): ${PERSONALITY_TONE[normalized.intentCategory]}`,
+    `Active Mentor Mode: ${modeMeta.label} | Today: ${todayIso()} | Tomorrow: ${tomorrowIso()} | Yesterday: ${yesterdayIso()}`,
     `LANGUAGE RULE: ${langDirective}`,
-    `SECURITY & HONESTY RULES:`,
-    `- Only state facts present in tool outputs or RETRIEVED PERSISTENT MEMORY below. Never invent numbers, activities, or completion status.`,
-    `- Do NOT call database mutation tools for general knowledge questions.`,
-    `- Never mark an entire course 100% complete when only one module was finished.`,
-    `- If the user gives an ambiguous instruction, ask one brief clarifying question instead of guessing.`,
-    `- For navigation requests ("Open my ECE dashboard", "Show my career progress", etc.), call navigate_to_dashboard with the exact route.`,
-    `- Do not add generic motivational fluff after every instruction.`,
-    ``,
-    `RETRIEVED PERSISTENT MEMORY:`,
-    JSON.stringify(memoryBundle, null, 2),
+    `CORE INTELLIGENCE RULES:`,
+    `- You are a genuine conversational AI, NOT just a database bot. Answer general knowledge, technical comparisons (e.g. VLSI vs Embedded), and everyday questions naturally with real explanations and examples.`,
+    `- NEVER reply with "I am based on your database" or "I can only answer from your stored data".`,
+    `- Do NOT call database tools for general knowledge or casual conversation. Use web_research only when current/external facts are needed.`,
+    `- Only state personal stats, completed hours, or tasks retrieved from tools or memory below. Never invent personal records.`,
+    `- Keep responses concise and matched to the question. Avoid generic motivational endings.`,
+    includeFullMemory
+      ? `\nRETRIEVED PERSISTENT MEMORY:\n${JSON.stringify(memoryBundle, null, 2)}`
+      : `\nUSER PROFILE SUMMARY: Name=${memoryBundle.profileMemory.userName}, Branch=${memoryBundle.profileMemory.profile.branch || 'Engineering'}`,
   ].join('\n');
+
+  let fallbackNotice: string | undefined;
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
@@ -410,19 +532,20 @@ export async function runAgentTurn(params: {
         let shouldTryNextModel = false;
 
         for (let step = 0; step < 5; step++) {
-          const res = await fetch(url, {
+          const res = await fetchWithTimeoutRetry(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               systemInstruction: { parts: [{ text: systemPrompt }] },
               contents,
               tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }],
-              generationConfig: { temperature: 0.4, maxOutputTokens: 1400 },
+              generationConfig: { temperature: 0.45, maxOutputTokens: 1400 },
             }),
           });
 
           if (!res.ok) {
-            if (step === 0) shouldTryNextModel = true;
+            fallbackNotice = describeProviderFailure(`Google Gemini (${model})`, res.status);
+            if (step === 0 && res.status !== 401 && res.status !== 403) shouldTryNextModel = true;
             break;
           }
           const data = (await res.json()) as any;
@@ -438,6 +561,7 @@ export async function runAgentTurn(params: {
               return {
                 reply: text,
                 language: normalized.language,
+                intentCategory: normalized.intentCategory,
                 actions,
                 navigationRoute,
                 requiresConfirmation,
@@ -470,8 +594,12 @@ export async function runAgentTurn(params: {
         }
 
         if (!shouldTryNextModel) break;
-      } catch (err) {
-        console.error(`Gemini (${model}) NEXUS AI failed, trying next model:`, err);
+      } catch (err: any) {
+        fallbackNotice =
+          err?.name === 'AbortError'
+            ? `Google Gemini (${model}) request timed out.`
+            : `Google Gemini (${model}) connection failed.`;
+        console.error(`Gemini (${model}) NEXUS AI error:`, err?.message || err);
       }
     }
   }
@@ -502,7 +630,7 @@ export async function runAgentTurn(params: {
       ];
 
       for (let step = 0; step < 5; step++) {
-        const res = await fetch(target.endpoint, {
+        const res = await fetchWithTimeoutRetry(target.endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -512,12 +640,15 @@ export async function runAgentTurn(params: {
             model: target.model,
             messages: oaiMessages,
             tools: oaiTools,
-            temperature: 0.4,
+            temperature: 0.45,
             max_tokens: 1400,
           }),
         });
 
-        if (!res.ok) break;
+        if (!res.ok) {
+          fallbackNotice = describeProviderFailure(`Groq (${target.model})`, res.status);
+          break;
+        }
         const data = (await res.json()) as any;
         const choice = data?.choices?.[0]?.message;
         const toolCalls = Array.isArray(choice?.tool_calls) ? choice.tool_calls : [];
@@ -528,12 +659,14 @@ export async function runAgentTurn(params: {
             return {
               reply: text,
               language: normalized.language,
+              intentCategory: normalized.intentCategory,
               actions,
               navigationRoute,
               requiresConfirmation,
               proactiveSuggestions,
               memoryUsed,
               providerUsed: `${target.label}:${target.model}`,
+              fallbackNotice,
               context: memoryBundle.profileMemory,
             };
           }
@@ -560,21 +693,40 @@ export async function runAgentTurn(params: {
           });
         }
       }
-    } catch (err) {
-      console.error('Free Groq NEXUS AI failed, using local bilingual engine:', err);
+    } catch (err: any) {
+      fallbackNotice =
+        err?.name === 'AbortError'
+          ? `Groq (${target.model}) request timed out.`
+          : `Groq (${target.model}) connection failed.`;
+      console.error('Free Groq NEXUS AI error:', err?.message || err);
     }
   }
 
-  const local = await runLocalBilingualEngine(params.userId, params.mode, cleanMessage, normalized, params.history);
+  const local = await runLocalBilingualEngine(
+    params.userId,
+    params.mode,
+    cleanMessage,
+    normalized,
+    params.history,
+    memoryBundle
+  );
+  const finalNotice = fallbackNotice || local.fallbackNotice;
+  const replyWithNotice =
+    finalNotice && !local.reply.includes(finalNotice)
+      ? `${local.reply}\n\n_Note: ${finalNotice}_`
+      : local.reply;
+
   return {
-    reply: local.reply,
+    reply: replyWithNotice,
     language: normalized.language,
+    intentCategory: normalized.intentCategory,
     actions: local.actions,
     navigationRoute: local.navigationRoute,
     requiresConfirmation: local.requiresConfirmation,
     proactiveSuggestions,
     memoryUsed,
     providerUsed: 'nexus-ai-local-bilingual',
+    fallbackNotice: finalNotice,
     context: memoryBundle.profileMemory,
   };
 }
@@ -584,12 +736,14 @@ async function runLocalBilingualEngine(
   mode: MentorMode,
   rawMessage: string,
   normalized: ReturnType<typeof normalizeBilingualInput>,
-  history: { role: 'user' | 'assistant'; content: string }[]
+  history: { role: 'user' | 'assistant'; content: string }[],
+  memoryBundle: Awaited<ReturnType<typeof retrieveRelevantMemory>>
 ): Promise<{
   reply: string;
   actions: ExecutedAgentAction[];
   navigationRoute?: string;
   requiresConfirmation?: AgentTurnResult['requiresConfirmation'];
+  fallbackNotice?: string;
 }> {
   const actions: ExecutedAgentAction[] = [];
   let navigationRoute: string | undefined;
@@ -605,7 +759,7 @@ async function runLocalBilingualEngine(
     .replace(/[?!.]+$/g, '')
     .trim();
 
-  // 1. Direct Dashboard Navigation Command (Test 4)
+  // 1. Direct Dashboard Navigation Command (Test 8)
   if (normalized.requestedRoute) {
     const exec = await executeAgentTool(userId, 'navigate_to_dashboard', normalized.requestedRoute);
     if (exec.action) actions.push(exec.action);
@@ -619,8 +773,42 @@ async function runLocalBilingualEngine(
     };
   }
 
-  // 1b. Multi-Turn Slot Filling: resolve follow-up replies when NEXUS AI previously asked for a task or project name
+  // 2. Follow-Up Context & Pronoun Resolution (Test 4 + Multi-Turn Slot Filling)
   const lastAssistantMsg = [...history].reverse().find((m) => m.role === 'assistant')?.content || '';
+  const lastTopicMatch =
+    lastAssistantMsg.match(/\*\*Recommended Topic:\*\*\s*([^\n*]+)/i) ||
+    lastAssistantMsg.match(/recommend\s+(?:focusing\s+on|studying|practising)\s+\*\*([^*]+)\*\*/i) ||
+    lastAssistantMsg.match(/overview\s+of\s+\*\*([^*]+)\*\*/i);
+  const lastTopic = lastTopicMatch?.[1]?.trim();
+
+  if (
+    lastTopic &&
+    /^(?:how\s+(?:much\s+time|long)\s+should\s+i\s+(?:spend|study|give|allocate)(?:\s+on\s+(?:it|that|this))?|how\s+many\s+(?:minutes|hours)\??)$/i.test(
+      strippedPolite
+    )
+  ) {
+    return {
+      reply: isTeluguTone
+        ? `**${lastTopic}** kosam **45 minutes** concentrated practice block ideal ga untundi — 20 min core concept review + 25 min hands-on coding/exercise. Deeni repati schedule lo add cheyamantara?`
+        : `For **${lastTopic}**, aim for a focused **45-minute block**: spend the first 15 minutes reviewing fundamentals and the remaining 30 minutes on a hands-on exercise. Would you like me to add **${lastTopic}** to tomorrow's schedule?`,
+      actions: [],
+    };
+  }
+
+  if (
+    lastTopic &&
+    /\b(?:add|schedule|put)\s+(?:it|that|this)\s+(?:to|for)\s+(?:my\s+)?(today|tomorrow)\b/i.test(lower)
+  ) {
+    const when = /\btomorrow\b/i.test(lower) ? 'tomorrow' : 'today';
+    const exec = await executeAgentTool(userId, 'create_task', { title: lastTopic, when, estimated_minutes: 45 });
+    if (exec.action) actions.push(exec.action);
+    const dateLabel = when === 'tomorrow' ? `tomorrow (${tomorrowIso()})` : `today (${todayIso()})`;
+    return {
+      reply: `Done! Added **${lastTopic}** (45 min) to your schedule for **${dateLabel}**.`,
+      actions,
+    };
+  }
+
   const isCancelOrNewQuestion =
     /^(?:no|cancel|never\s*mind|skip|what|how|which|who|why|when|where|hi|hello)\b/i.test(strippedPolite) ||
     /\?$/.test(rawMessage.trim());
@@ -636,7 +824,7 @@ async function runLocalBilingualEngine(
         return {
           reply: isTeluguTone
             ? `Done! **${titleClean}** ni mee ${slotWhen === 'tomorrow' ? 'repati' : 'ivala'} schedule (${dateLabel}) lo add chesanu. Inka emaina add cheyalante cheppandi!`
-            : `Got it! I've added **${titleClean}** to your schedule for **${dateLabel}**. Let me know if you'd like to break it into steps or add another task!`,
+            : `Got it! I've added **${titleClean}** to your schedule for **${dateLabel}**.`,
           actions,
         };
       }
@@ -648,14 +836,40 @@ async function runLocalBilingualEngine(
         const exec = await executeAgentTool(userId, 'create_project', { title: projClean, stage: 'idea' });
         if (exec.action) actions.push(exec.action);
         return {
-          reply: `Awesome! I've created your project **${projClean}** in the Innovation & Projects Lab. Whenever you're ready, tell me its technologies or milestones and I'll organize those too.`,
+          reply: `Created project **${projClean}** in the Innovation & Projects Lab. Share its tech stack or milestones anytime to track them.`,
           actions,
         };
       }
     }
   }
 
-  // 2. Remember explicit personal memory instruction ("remember that I ...", "naa weakness ...", "gurthupettuko ...")
+  // 3. Memory Management ("What do you remember?", "Remember that ...", "Clear history")
+  if (/\b(?:what\s+do\s+you\s+remember|show\s+(?:my\s+)?memory|what\s+have\s+you\s+remembered)\b/i.test(lower)) {
+    const profileNotes = memoryBundle.savedMemoryNotes.profile.map((m) => `- [Profile] ${m.content}`);
+    const activityNotes = memoryBundle.savedMemoryNotes.activity.slice(0, 5).map((m) => `- [Activity] ${m.content}`);
+    const convoNotes = memoryBundle.savedMemoryNotes.conversation.slice(0, 3).map((m) => `- [Conversation] ${m.content}`);
+    const allNotes = [...profileNotes, ...activityNotes, ...convoNotes];
+    return {
+      reply:
+        allNotes.length > 0
+          ? `Here is what I actually have stored in your persistent NEXUS memory:\n\n${allNotes.join('\n')}\n\nYou can edit or delete any item in **Memory Vault**.`
+          : `I don't have any custom memory notes saved yet beyond your active projects, courses, and logs. Say _"Remember that I want to focus on TinyML"_ anytime to pin a preference.`,
+      actions: [],
+    };
+  }
+
+  if (/\bclear\s+(?:my\s+)?(?:conversation|chat|agent)\s*history\b/i.test(lower)) {
+    return {
+      reply: `Confirm clearing your NEXUS AI conversation history? Your saved tasks, learning logs, projects, and Profile Memory notes will stay safe.`,
+      actions: [],
+      requiresConfirmation: {
+        tool: 'clear_conversation_history',
+        prompt: 'Clear all saved messages in NEXUS AI conversation history?',
+        args: {},
+      },
+    };
+  }
+
   const rememberMatch = strippedPolite.match(/(?:remember(?:\s+that)?|note\s+that|gurthupettuko|save\s+(?:to\s+)?memory)\s*:?\s*(.+)/i);
   if (rememberMatch && rememberMatch[1].trim().length >= 5) {
     const exec = await executeAgentTool(userId, 'save_memory_fact', {
@@ -665,12 +879,12 @@ async function runLocalBilingualEngine(
     });
     if (exec.action) actions.push(exec.action);
     return {
-      reply: `Got it — I've saved that to your persistent NEXUS memory: _"${rememberMatch[1].trim()}"_.`,
+      reply: `Got it — saved to your persistent NEXUS memory: _"${rememberMatch[1].trim()}"_.`,
       actions,
     };
   }
 
-  // 3. Bulk Move Unfinished Tasks (Confirmation-Gated)
+  // 4. Bulk Move Unfinished Tasks & Delete Task (Confirmation-Gated)
   if (/\b(move|shift|reschedule)\b.*\b(unfinished|remaining|pending|incomplete)\b.*\btasks?\b.*\btomorrow\b/i.test(lower)) {
     const exec = await executeAgentTool(userId, 'move_unfinished_tasks_tomorrow', {});
     if (exec.requiresConfirmation) {
@@ -687,14 +901,29 @@ async function runLocalBilingualEngine(
     };
   }
 
-  // 4. Course Partial Module Completion ("AI agents course lo first module complete chesanu" / "completed module 1 of ...")
+  const deleteTaskMatch = strippedPolite.match(/(?:delete|remove)\s+(?:the\s+)?task\s*(?:called|named|:)?\s*["']?([^"'\n.;]+)["']?/i);
+  if (deleteTaskMatch && deleteTaskMatch[1].trim().length >= 2) {
+    const exec = await executeAgentTool(userId, 'delete_task', { title: deleteTaskMatch[1].trim() });
+    if (exec.requiresConfirmation) {
+      return {
+        reply: exec.requiresConfirmation.prompt,
+        actions: [],
+        requiresConfirmation: exec.requiresConfirmation,
+      };
+    }
+    return {
+      reply: exec.result?.error || 'Could not locate that task.',
+      actions: [],
+    };
+  }
+
+  // 5. Course Partial Module Completion
   const moduleMatch =
     rawMessage.match(/(?:completed|finished|did)\s+(?:the\s+)?(first|second|third|fourth|module\s*\d+|part\s*\d+|lesson\s*\d+)\s+(?:in|of|from)\s+([^.\n]+)/i) ||
     rawMessage.match(/([a-z0-9\s\-]+?)\s+course\s+lo\s+(first|second|third|1st|2nd|3rd|module\s*\d+|lesson\s*\d+)\s+(?:module\s*)?(?:complete|finish|chesanu)/i);
   if (moduleMatch) {
     const isTenglishForm = /course\s+lo/i.test(moduleMatch[0]);
     const courseName = (isTenglishForm ? moduleMatch[1] : moduleMatch[2])
-      .replace(/^(?:nenu|neenu|ivala|ivaala|eroju|today|my)\s+/gi, '')
       .replace(/^(?:nenu|neenu|ivala|ivaala|eroju|today|my)\s+/gi, '')
       .replace(/\bcourse\b/i, '')
       .replace(/[.!?]+$/, '')
@@ -720,7 +949,49 @@ async function runLocalBilingualEngine(
     };
   }
 
-  // 5. Create Project (supports polite phrasings too)
+  // 6. Project Update (supports English & Telugu/Tenglish — Test 6) & Project Creation
+  const projectUpdateMatch =
+    /\bproject\b/i.test(lower) &&
+    /\bupdate\b|\bprogress\b|\badvance\b|\bstage\b/i.test(lower) &&
+    !/\b(?:create|new|start|status)\b/i.test(lower);
+  if (projectUpdateMatch) {
+    const pctMatch = rawMessage.match(/(\d{1,3})\s*%/);
+    const stageMatch = rawMessage.match(/\b(idea|research|planning|development|testing|prototype|final_product|published)\b/i);
+    const hintTitleMatch = strippedPolite.match(/\b(?:my|naa?|the)?\s*([a-z0-9\s\-]{2,40}?)\s+project\b/i);
+    const hint = (hintTitleMatch?.[1] || '')
+      .replace(/\b(?:update|progress|status|check|my|naa?)\b/gi, '')
+      .trim()
+      .toLowerCase();
+
+    const projects = memoryBundle.profileMemory.projects || [];
+    const matched =
+      (hint ? projects.find((p) => p.title.toLowerCase().includes(hint)) : undefined) ||
+      (projects.length === 1 ? projects[0] : projects.find((p) => p.stage !== 'published'));
+
+    if (!matched) {
+      return {
+        reply: isTeluguTone
+          ? `Mee workspace lo inka project add cheyaledu. Mee project peru cheppandi, nenu Innovation Lab lo create chesi progress track chestanu!`
+          : `You don't have a saved project yet to update. Tell me the name of your project and I'll create it and start tracking its progress.`,
+        actions: [],
+      };
+    }
+
+    const nextPct = pctMatch ? Math.min(100, Math.max(0, Number(pctMatch[1]))) : Math.min(95, (matched.progressPct || 0) + 10);
+    const exec = await executeAgentTool(userId, 'update_project_progress', {
+      title: matched.title,
+      progress_pct: nextPct,
+      ...(stageMatch ? { stage: stageMatch[1].toLowerCase() } : {}),
+    });
+    if (exec.action) actions.push(exec.action);
+    return {
+      reply: isTeluguTone
+        ? `Done! **${matched.title}** project progress ni **${nextPct}%** (${exec.result.stage || matched.stage} stage) ga update chesanu. Inka exact stage leda milestone update cheyalante cheppandi.`
+        : `Updated **${matched.title}** — progress is now **${nextPct}%** (stage: **${exec.result.stage || matched.stage}**).`,
+      actions,
+    };
+  }
+
   const projectMatch = strippedPolite.match(
     /(?:create|add|start|make|build)\s+(?:a\s+)?(?:new\s+)?project\s*(?:called|named|titled|:)?\s*["']?([^"'\n.;]+)["']?/i
   );
@@ -753,7 +1024,7 @@ async function runLocalBilingualEngine(
     if (exec.action) actions.push(exec.action);
   }
 
-  // 6. Natural Task Scheduling (handles single, multi-item, polite, and slot-prompt requests for Today/Tomorrow)
+  // 7. Natural Task Scheduling
   const multiTaskTrigger =
     /(?:schedule|add|create|plan|put)\s+(?:my\s+)?(?:daily\s+)?tasks?(?:\s+(?:to|for|in)\s+(?:my\s+)?(?:schedule\s+(?:for\s+)?)?(today|tomorrow))?\s*[:\-]\s*([\s\S]+)/i.exec(
       strippedPolite
@@ -789,13 +1060,12 @@ async function runLocalBilingualEngine(
     !projectMatch &&
     actions.length === 0 &&
     looksLikeTaskAction &&
-    /\b(?:tomorrow|today|repu|repati|ivala|eroju|schedule|task)\b/i.test(strippedPolite);
+    /\b(?:tomorrow|today|repu|repati|ivala|eroju|schedule|task)\b/i.test(lower);
 
   if (singleTaskNaturalMatch) {
-    const isTomorrowTarget = /\b(tomorrow(?:'s)?|repu|repati|నెక్స్ట్ డే|రేపు|రేపటి)\b/i.test(strippedPolite);
+    const isTomorrowTarget = /\b(tomorrow(?:'s)?|repu|repati|నెక్స్ట్ డే|రేపు|రేపటి)\b/i.test(rawMessage);
     const when: 'today' | 'tomorrow' = isTomorrowTarget ? 'tomorrow' : 'today';
 
-    // Try extracting task title cleanly from either "add <title> to tomorrow's schedule" or "add a task for tomorrow: <title>"
     const colonSplit = strippedPolite.match(/[:\-]\s*(.+)$/);
     let candidateTitle = colonSplit ? colonSplit[1] : strippedPolite;
 
@@ -805,12 +1075,11 @@ async function runLocalBilingualEngine(
         .replace(/\b(?:in|to|for|on)\s+(?:my\s+)?(?:daily\s+)?(?:schedule|plan|list)(?:\s+(?:for|of)\s+(?:tomorrow(?:'s)?|today(?:'s)?)(?:\s+work)?)?/gi, ' ')
         .replace(/\b(?:in|to|for|on)\s+(?:my\s+)?(?:tomorrow(?:'s)?|today(?:'s)?|repati|repu|ivala|eroju)(?:\s+(?:work|schedule|tasks?|plan))?/gi, ' ')
         .replace(/\b(?:a\s+)?(?:task|work)\b/gi, (match, offset, full) => {
-          // Only drop standalone filler "a task" / "task" / "work" when not part of something meaningful like "framework" or "homework"
           const prev = offset > 0 ? full[offset - 1] : ' ';
           const next = full[offset + match.length] || ' ';
           return /\s/.test(prev) && /\s/.test(next) ? ' ' : match;
         })
-        .replace(/\s+(?:add\s+chey|add\s+cheyi|schedule\s+chey|pettu|called|named)\b/gi, ' ')
+        .replace(/\s+(?:add\s+cheyyi|add\s+chey|add\s+cheyi|schedule\s+cheyyi|schedule\s+chey|pettu|called|named)\b/gi, ' ')
         .replace(/\s+/g, ' ')
         .trim();
     } else {
@@ -826,12 +1095,11 @@ async function runLocalBilingualEngine(
           ? `Done! **${candidateTitle}** ni mee ${when === 'tomorrow' ? 'repati' : 'ivala'} schedule (${dateStr}) lo add chesanu. Inka emaina add cheyala?`
           : exec.result?.duplicatePrevented
           ? `**${candidateTitle}** is already in your schedule for **${dateStr}**. Would you like to add a different task or adjust its priority?`
-          : `Done! I've added **${candidateTitle}** to your schedule for **${dateStr}**. Would you like to add another task or plan time for it?`,
+          : `Done! I've added **${candidateTitle}** to your schedule for **${dateStr}**.`,
         actions,
       };
     }
 
-    // Intent to add a task for tomorrow/today is clear, but the user hasn't told us *what* task yet!
     return {
       reply: isTeluguTone
         ? `Tappakunda! ${when === 'tomorrow' ? 'Repati (tomorrow)' : 'Ivala'} schedule lo ee task add cheyali? Task peru cheppandi, ventane save chestanu.`
@@ -840,10 +1108,10 @@ async function runLocalBilingualEngine(
     };
   }
 
-  // 7. Complete Task first if user explicitly says "mark <task> completed/done" or completes a matching pending task
-  const explicitMarkTask = strippedPolite.match(
-    /(?:mark|complete|finished|finish)\s+(?:the\s+)?(?:task\s+)?(?:my\s+)?["']?([^"'\n.;]+?)(?:\s+as\s+(?:completed|done))["']?$/i
-  ) || strippedPolite.match(/^(?:mark|complete|finish)\s+(?:task\s+)?(?:my\s+)?["']?([^"'\n.;]+?)["']?$/i);
+  // 8. Complete Task
+  const explicitMarkTask =
+    strippedPolite.match(/(?:mark|complete|finished|finish)\s+(?:the\s+)?(?:task\s+)?(?:my\s+)?["']?([^"'\n.;]+?)(?:\s+as\s+(?:completed|done))["']?$/i) ||
+    strippedPolite.match(/^(?:mark|complete|finish)\s+(?:task\s+)?(?:my\s+)?["']?([^"'\n.;]+?)["']?$/i);
   if (explicitMarkTask && actions.length === 0 && !projectMatch && !/\bmodule\b/i.test(strippedPolite) && !/\b\d+\s*(?:min|minutes|hrs?|hours?)\b/i.test(strippedPolite)) {
     const candidate = explicitMarkTask[1].replace(/\b(task|as|completed|done)\b/gi, '').trim();
     if (candidate.length >= 2) {
@@ -852,14 +1120,17 @@ async function runLocalBilingualEngine(
     }
   }
 
-  // 8. Natural Daily Learning / Multi-Clause Activity Logging (Tests 1, 2, 8)
+  // 9. Natural Daily Learning / Multi-Clause Activity Logging (English, Telugu script, Tenglish)
   const isInfoQuestion =
     /^(?:what|how|which|who|why|when|where|show|am\s+i|is\s+there|are\s+there|tell\s+me|explain|do\s+you\s+know|did\s+i)\b/i.test(
       lower
     );
-  if (!isInfoQuestion && !projectMatch && actions.length === 0) {
-    const clauses = rawMessage
-      .replace(/\b(?:today|yesterday|tomorrow|ivala|ivaala|eroju|nenu|neenu)\b/gi, ' ')
+  if (!isInfoQuestion && !projectMatch && actions.length === 0 && normalized.intentCategory === 'activity_update') {
+    const preCleaned = rawMessage
+      .replace(/ఈరోజు|ఇవాళ|నేను|నిన్న/g, ' ')
+      .replace(/\b(?:today|yesterday|tomorrow|ivala|ivaala|eroju|eeroju|nenu|neenu)\b/gi, ' ');
+
+    const clauses = preCleaned
       .split(/,|\band\b|;/i)
       .map((c) => c.trim())
       .filter((c) => c.length >= 5);
@@ -867,7 +1138,7 @@ async function runLocalBilingualEngine(
     let duplicateHitTopic = '';
     for (const clause of clauses) {
       const activityVerb =
-        /(?:learned|learnt|studied|study|revised|revise|practised|practiced|worked\s+on|working\s+on|building|built|completed|finished|solved|nerchukunnanu|nerchukunna|sadivanu|chadivanu|chesanu|నేర్చుకున్నాను|పూర్తి)/i.test(
+        /(?:learned|learnt|studied|study|revised|revise|practised|practiced|worked\s+on|working\s+on|building|built|completed|finished|solved|nerchukunnanu|nerchukunna|sadivanu|chadivanu|chesanu|నేర్చుకున్నాను|నేర్చుకున్నా|పూర్తి\s*చేశాను|చేశాను)/i.test(
           clause
         );
       if (!activityVerb) continue;
@@ -879,9 +1150,9 @@ async function runLocalBilingualEngine(
         mins = /^h/i.test(minsMatch[2]) ? Math.round(val * 60) : Math.round(val);
       }
 
-      // Extract clean subject/topic
       let topic = clause
         .replace(/^(?:i\s+am|i'm|i)\s+/i, '')
+        .replace(/నేర్చుకున్నాను|నేర్చుకున్నా|పూర్తి\s*చేశాను|చేశాను|గురించి/g, ' ')
         .replace(/\b(?:currently|now|right\s+now)\b/gi, '')
         .replace(/\b(?:learned|learnt|studied|revised|practised|practiced|worked\s+on|working\s+on|completed|finished|solved|nerchukunnanu|nerchukunna|sadivanu|chadivanu|chesanu|gurinchi|about|my|the|a|an|for|two|three|problems?|revision)\b/gi, ' ')
         .replace(/(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m)\b/gi, ' ')
@@ -891,6 +1162,8 @@ async function runLocalBilingualEngine(
 
       if (/coding\s+problems?/i.test(clause) && (!topic || topic.length < 3)) {
         topic = 'Coding Problems';
+      } else if (/python/i.test(clause) && /practice/i.test(clause)) {
+        topic = 'Python practice';
       } else if (/python/i.test(clause) && /revis/i.test(clause)) {
         topic = 'Python revision';
       } else if (!topic && /ai\s*agents?/i.test(clause)) {
@@ -928,16 +1201,32 @@ async function runLocalBilingualEngine(
     const summaryList = actions.map((a) => `- **${a.label}** — ${a.detail}`).join('\n');
     return {
       reply: isTeluguTone
-        ? `Chala bagundi! Mee NEXUS workspace lo update chesanu:\n\n${summaryList}\n\nInka emaina add cheyalanna, ledha plan cheyalanna cheppandi!`
-        : `Awesome, I've taken care of that in your NEXUS workspace:\n\n${summaryList}\n\nLet me know if you want to plan the next step or explore how this fits into your goals!`,
+        ? `Chala bagundi! Mee NEXUS workspace lo update chesanu:\n\n${summaryList}`
+        : `Done — updated in your NEXUS workspace:\n\n${summaryList}`,
       actions,
       navigationRoute,
       requiresConfirmation,
     };
   }
 
-  // 9. Database Queries (Tests 3, 5, and Q&A over Progress/Skills/Monthly Reports)
-  if (/\b(what\s+did\s+i\s+(?:complete|do|learn)|completed\s+today|done\s+today|today'?s?\s+progress)\b/i.test(lower)) {
+  // 10. Database Queries (Today, Yesterday, Week, Month, Career, Schedule/Stats)
+  if (/\b(?:what\s+did\s+i\s+(?:study|complete|do|learn)|activities?|completed)\b.*\byesterday\b|\byesterday'?s?\s+(?:progress|activities?|study)\b/i.test(lower)) {
+    const yDate = yesterdayIso();
+    const q = (await executeAgentTool(userId, 'retrieve_daily_progress', { date: yDate })).result;
+    const doneItems = [
+      ...q.completedTasks.map((t: any) => `- Completed task: **${t.title}**`),
+      ...q.learningLogs.map((l: any) => `- Studied **${l.topic}** (${l.duration_minutes}m · ${l.domain.toUpperCase()})`),
+    ];
+    return {
+      reply:
+        doneItems.length > 0
+          ? `Yesterday (**${yDate}** — **${q.learningHours}h** logged), you recorded:\n\n${doneItems.join('\n')}`
+          : `No study sessions or completed tasks were logged for yesterday (**${yDate}**).`,
+      actions: [],
+    };
+  }
+
+  if (/\b(what\s+did\s+i\s+(?:complete|do|learn|study)|completed\s+today|done\s+today|today'?s?\s+progress)\b/i.test(lower)) {
     const q = (await executeAgentTool(userId, 'retrieve_daily_progress', {})).result;
     const doneItems = [
       ...q.completedTasks.map((t: any) => `- Completed task: **${t.title}**`),
@@ -976,6 +1265,51 @@ async function runLocalBilingualEngine(
         `- **Previous Month (${q.previousMonth.monthKey}):** ${q.previousMonth.learningHours}h · ${q.previousMonth.tasksCompleted} tasks completed`,
         `- **Comparison:** ${q.deltaHours >= 0 ? `+${q.deltaHours}h` : `${q.deltaHours}h`} vs ${q.previousMonth.monthKey}`,
       ].join('\n'),
+      actions: [],
+    };
+  }
+
+  if (/\bwhat\s+should\s+i\s+(?:study|learn|revise|practise)\s*(?:tomorrow|today|next)?\b/i.test(lower)) {
+    const state = (await executeAgentTool(userId, 'retrieve_dashboard_statistics', {})).result;
+    const weakSkill = state.weakEceSkills?.[0];
+    const activeCourse = state.courses?.find((c: any) => c.status !== 'completed');
+    const activeProject = state.projects?.[0];
+
+    let topic = 'TinyML & ESP32 Sensor Inference';
+    let rationale = 'It bridges Python AI fundamentals directly into practical Embedded Systems hardware.';
+    if (weakSkill) {
+      topic = `${weakSkill.name} (${weakSkill.module})`;
+      rationale = `It is currently at ${weakSkill.current_proficiency}% proficiency${weakSkill.gap_notes ? ` (${weakSkill.gap_notes})` : ''}.`;
+    } else if (activeCourse) {
+      topic = `${activeCourse.title} — next module`;
+      rationale = `You are currently at ${activeCourse.completion_pct}% on this course.`;
+    } else if (activeProject) {
+      topic = `${activeProject.title} milestone work`;
+      rationale = `Advancing your active project (${activeProject.stage}, ${activeProject.progress_pct}%) builds tangible proof-of-work.`;
+    }
+
+    return {
+      reply: [
+        `**Recommended Topic:** ${topic}`,
+        ``,
+        `Why: ${rationale}`,
+        ``,
+        `Ask _"How much time should I spend?"_ or tell me _"Add it to tomorrow's schedule"_ anytime.`,
+      ].join('\n'),
+      actions: [],
+    };
+  }
+
+  if (/\bcareer\s+(?:progress|status|applications?)\b/i.test(lower)) {
+    const c = (await executeAgentTool(userId, 'retrieve_career_progress', {})).result;
+    return {
+      reply:
+        c.applicationsCount > 0
+          ? `### Career Progress\n- **Tracked Applications:** ${c.applicationsCount}\n${c.applications
+              .slice(0, 6)
+              .map((a: any) => `- **${a.job_title}** @ ${a.company} — ${a.status}`)
+              .join('\n')}`
+          : `You have **0 career applications** tracked yet${c.careerVision ? ` (Vision: _${c.careerVision}_)` : ''}. Head to Career Tracker or tell me an internship you're targeting to log it.`,
       actions: [],
     };
   }
@@ -1029,15 +1363,18 @@ async function runLocalBilingualEngine(
     };
   }
 
-  // 10. Conversational Mentor / General Knowledge Q&A (Test 9 — never creates fake records!)
+  // 11. Conversational Intelligence / General Knowledge / Career Guidance (zero DB dumps!)
   const mentorResult = await generateMentorReply({
     userId,
     mode,
     userMessage: rawMessage,
     history,
+    intentCategory: normalized.intentCategory,
+    language: normalized.language,
   });
   return {
     reply: mentorResult.reply,
     actions: [],
+    fallbackNotice: mentorResult.fallbackNotice,
   };
 }

@@ -1,4 +1,6 @@
 import { dbAll, dbGet } from '../db/database.js';
+import { answerGeneralQuestionLocally } from './knowledgeService.js';
+import type { DetectedLanguage, IntentCategory } from './intentService.js';
 
 export type MentorMode =
   | 'ai_learning'
@@ -152,16 +154,66 @@ export function getGeminiModelCandidates(): string[] {
   );
 }
 
+export interface LlmCallOutcome {
+  ok: boolean;
+  text?: string;
+  providerUsed: string;
+  fallbackNotice?: string;
+}
+
+export async function fetchWithTimeoutRetry(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 15000,
+  maxRetries = 1
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      clearTimeout(timer);
+      if (res.status >= 500 && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Network request timed out');
+}
+
+export function describeProviderFailure(providerLabel: string, status: number): string {
+  if (status === 401 || status === 403) {
+    return `${providerLabel} rejected the API key (HTTP ${status}). Verify your free API key in environment variables.`;
+  }
+  if (status === 429) {
+    return `${providerLabel} free-tier rate limit reached (HTTP 429). Switched to built-in free assistant for this turn.`;
+  }
+  if (status >= 500) {
+    return `${providerLabel} temporarily unavailable (HTTP ${status}). Switched to built-in free assistant for this turn.`;
+  }
+  return `${providerLabel} returned HTTP ${status}. Switched to built-in free assistant for this turn.`;
+}
+
 export async function generateFreeLlmText(opts: {
   systemPrompt?: string;
   history?: { role: 'user' | 'assistant'; content: string }[];
   userMessage: string;
   temperature?: number;
   maxTokens?: number;
-}): Promise<{ text: string; providerUsed: string } | null> {
+}): Promise<LlmCallOutcome | null> {
   const temperature = opts.temperature ?? 0.6;
   const maxTokens = opts.maxTokens ?? 1400;
   const history = opts.history || [];
+  let failureNotice: string | undefined;
 
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
@@ -182,19 +234,26 @@ export async function generateFreeLlmText(opts: {
         if (opts.systemPrompt) {
           body.systemInstruction = { parts: [{ text: opts.systemPrompt }] };
         }
-        const response = await fetch(url, {
+        const response = await fetchWithTimeoutRetry(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
-        if (!response.ok) continue;
+        if (!response.ok) {
+          failureNotice = describeProviderFailure(`Google Gemini (${model})`, response.status);
+          if (response.status === 401 || response.status === 403) break;
+          continue;
+        }
         const data = (await response.json()) as any;
         const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
         if (text && typeof text === 'string' && text.trim()) {
-          return { text: text.trim(), providerUsed: `gemini:${model}` };
+          return { ok: true, text: text.trim(), providerUsed: `gemini:${model}` };
         }
-      } catch (err) {
-        console.error(`Free Gemini (${model}) call failed, trying next candidate:`, err);
+      } catch (err: any) {
+        failureNotice =
+          err?.name === 'AbortError'
+            ? `Google Gemini (${model}) timed out. Using built-in free assistant.`
+            : `Google Gemini (${model}) network error. Using built-in free assistant.`;
       }
     }
   }
@@ -208,7 +267,7 @@ export async function generateFreeLlmText(opts: {
         ...history.slice(-12).map((m) => ({ role: m.role, content: m.content })),
         { role: 'user', content: opts.userMessage },
       ];
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      const res = await fetchWithTimeoutRetry('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -225,15 +284,20 @@ export async function generateFreeLlmText(opts: {
         const data = (await res.json()) as any;
         const text = data?.choices?.[0]?.message?.content;
         if (typeof text === 'string' && text.trim()) {
-          return { text: text.trim(), providerUsed: `groq:${groqModel}` };
+          return { ok: true, text: text.trim(), providerUsed: `groq:${groqModel}` };
         }
+      } else {
+        failureNotice = describeProviderFailure(`Groq (${groqModel})`, res.status);
       }
-    } catch (err) {
-      console.error('Free Groq call failed, falling back to local context engine:', err);
+    } catch (err: any) {
+      failureNotice =
+        err?.name === 'AbortError'
+          ? `Groq (${groqModel}) timed out. Using built-in free assistant.`
+          : `Groq (${groqModel}) network error. Using built-in free assistant.`;
     }
   }
 
-  return null;
+  return failureNotice ? { ok: false, providerUsed: 'local_fallback', fallbackNotice: failureNotice } : null;
 }
 
 export async function generateMentorReply(params: {
@@ -241,15 +305,18 @@ export async function generateMentorReply(params: {
   mode: MentorMode;
   userMessage: string;
   history: { role: 'user' | 'assistant'; content: string }[];
-}): Promise<{ reply: string; providerUsed: string; context: RetrievedMentorContext }> {
+  intentCategory?: IntentCategory;
+  language?: DetectedLanguage;
+}): Promise<{ reply: string; providerUsed: string; context: RetrievedMentorContext; fallbackNotice?: string }> {
   const context = await buildMentorContext(params.userId);
   const modeMeta = MENTOR_MODES[params.mode] || MENTOR_MODES.ai_learning;
+  const intent = params.intentCategory || 'technical_mentoring';
 
   const systemPrompt = [
     `You are NEXUS AI MENTOR, the personal engineering and growth mentor inside NEXUS 2027.`,
-    `Personality: Professional, friendly, technically knowledgeable across AI and Electronics & Communication Engineering (ECE), encouraging yet realistic, beginner-friendly when teaching, honest about limitations, and focused on practical implementation.`,
+    `Personality: Calm, intelligent, professional, friendly, naturally conversational, never robotic or repetitive.`,
     `Active Mentor Mode: ${modeMeta.label} — ${modeMeta.focusPrompt}`,
-    `CRITICAL HONESTY RULE: You ONLY know what is present in the RETRIEVED USER CONTEXT below and the current conversation history. Do NOT invent or claim to remember anything that is not explicitly stored in the retrieved context.`,
+    `IMPORTANT: You are a full conversational AI — NEVER answer general questions by saying "I am based on your database". Answer general technical or conceptual questions naturally using your engineering knowledge. Only reference RETRIEVED USER CONTEXT when personal progress, projects, or recommendations are relevant.`,
     ``,
     `RETRIEVED USER CONTEXT (from persistent database):`,
     JSON.stringify(context, null, 2),
@@ -262,44 +329,90 @@ export async function generateMentorReply(params: {
     temperature: 0.6,
     maxTokens: 1400,
   });
-  if (llm) {
+  if (llm?.ok && llm.text) {
     return { reply: llm.text, providerUsed: llm.providerUsed, context };
   }
 
-  const reply = buildGroundedLocalMentorReply(params.mode, params.userMessage, context);
-  return { reply, providerUsed: 'local_context_engine', context };
+  const reply = await buildGroundedLocalMentorReply(
+    params.mode,
+    params.userMessage,
+    context,
+    intent,
+    params.language || 'en'
+  );
+  return {
+    reply,
+    providerUsed: 'local_context_engine',
+    context,
+    fallbackNotice: llm?.fallbackNotice,
+  };
 }
 
-function buildGroundedLocalMentorReply(
+async function buildGroundedLocalMentorReply(
   mode: MentorMode,
   userMessage: string,
-  ctx: RetrievedMentorContext
-): string {
+  ctx: RetrievedMentorContext,
+  intent: IntentCategory,
+  language: DetectedLanguage
+): Promise<string> {
   const lower = userMessage.toLowerCase().trim();
   const firstName = ctx.userName?.split(' ')[0] || 'there';
-  const isTelugu = /\b(nenu|naaku|ivala|repu|ela|em|gurinchi|chesanu|chupinchu)\b|[\u0C00-\u0C7F]/i.test(userMessage);
+  const isTelugu =
+    language === 'te' ||
+    language === 'te-en' ||
+    /\b(nenu|naaku|ivala|repu|ela|em|gurinchi|chesanu|chupinchu)\b|[\u0C00-\u0C7F]/i.test(userMessage);
 
   // Warm greeting handling
-  if (/^(hi|hello|hey|good\s+(?:morning|afternoon|evening)|namaste|ela\s+unnav|hi\s+nexus|hello\s+nexus)[!.,\s]*$/i.test(lower)) {
+  if (/^(hi|hello|hey|good\s+(?:morning|afternoon|evening)|namaste|namaskaram|ela\s+unnav|hi\s+nexus|hello\s+nexus|thanks|thank\s+you)[!.,\s]*$/i.test(lower)) {
     const focusNote = ctx.profile.dailyFocus
-      ? `Right now your focus is set to **${ctx.profile.dailyFocus}**.`
-      : `Tell me what you're working on today or ask me to add tasks to your schedule.`;
+      ? `Your active focus is **${ctx.profile.dailyFocus}**.`
+      : `What would you like to learn, discuss, or plan today?`;
     return isTelugu
-      ? `Hey ${firstName}! Nenu baagunnanu, thanks for asking. ${focusNote} Eeroju manam em plan cheddam?`
-      : `Hey ${firstName}! Great to see you. ${focusNote} How can I help you move forward today?`;
+      ? `Hey ${firstName}! Nenu baagunnanu, ready ga unnanu. ${focusNote} Eeroju manam em nerchukundam leda build cheddam?`
+      : `Hey ${firstName}! Good to see you. ${focusNote}`;
   }
 
-  // Specific AI / ECE mentoring answers (without fabricating user data)
-  if (/backpropagation|gradient\s+descent|neural\s+network/i.test(lower)) {
+  // General Knowledge / Internet Research -> NEVER dump database!
+  if (intent === 'general_knowledge' || intent === 'internet_research') {
+    const gen = await answerGeneralQuestionLocally({
+      query: userMessage,
+      language,
+      intentCategory: intent,
+    });
+    return gen.reply;
+  }
+
+  // Career Confusion / Career Advice -> empathetic & practical guidance
+  if (intent === 'career_guidance' || /confused.*career|career.*confused/i.test(lower)) {
+    const projHint =
+      ctx.projects.length > 0
+        ? `You already have real momentum with **${ctx.projects[0].title}** (${ctx.projects[0].stage}).`
+        : `Building 1–2 concrete projects will give you much clearer signals than overthinking job titles.`;
     return [
-      `Great question, ${firstName}! **Backpropagation** is simply how a neural network figures out which weights caused an error and how much to adjust each one.`,
+      `It's completely normal to feel unsure about career direction—especially across **AI** and **ECE**, where the options overlap. Here is a calm way to narrow it down:`,
       ``,
-      `1. **Forward pass:** Inputs flow through weights and activations to produce a prediction.`,
-      `2. **Loss:** We measure how far off the prediction is from the true label.`,
-      `3. **Backward pass (Chain Rule):** Starting from the loss, we compute gradients layer-by-layer backward so each weight shifts slightly in the direction that shrinks error.`,
+      `1. **Pick one primary lane for the next 60 days** instead of splitting attention everywhere:`,
+      `   - **Applied AI & Agents:** Python, LLM APIs, RAG, tool calling, deployed web systems.`,
+      `   - **Embedded AI / Edge Hardware:** ESP32/STM32, Embedded C, TinyML, sensors & PCB integration.`,
+      `   - **VLSI & Verification:** Digital RTL in Verilog/SystemVerilog, verification, and EDA tools.`,
+      `2. ${projHint}`,
+      `3. **Validate by shipping:** Build one working 2-week demo in your top choice and notice what energizes you most.`,
       ``,
-      `If you'd like, I can schedule a 30-minute Python micro-exercise to code a 2-layer backprop loop from scratch—just say _"Add code tiny backprop in Python to tomorrow's schedule"_.`,
+      `Which of those three directions feels closest to what you enjoy right now?`,
     ].join('\n');
+  }
+
+  // Known technical/conceptual explainers
+  const maybeConcept = await answerGeneralQuestionLocally({
+    query: userMessage,
+    language,
+    intentCategory: 'general_knowledge',
+  });
+  if (
+    maybeConcept.usedWebResearch ||
+    /\b(vlsi|embedded|backpropagation|neural|artificial intelligence|machine learning|tinyml|edge ai|space)\b/i.test(lower)
+  ) {
+    return maybeConcept.reply;
   }
 
   if (/confused|where\s+to\s+start|how\s+to\s+start|ai\s+agents?|tool\s+calling|rag|transformers?/i.test(lower)) {
@@ -310,59 +423,24 @@ function buildGroundedLocalMentorReply(
     return [
       `Let's break this down calmly, ${firstName}. ${projectHook}`,
       ``,
-      `- **If learning AI Agents:** Start with **structured JSON outputs -> tool calling -> conversation memory**, because those three pieces let an assistant actually take actions instead of just chatting.`,
-      `- **If learning RAG / LLMs:** Build a tiny pipeline first: *chunk text -> create embeddings -> retrieve top-3 matches -> answer grounded strictly in those chunks*.`,
+      `- **Learning AI Agents:** Start with **structured outputs → tool calling → conversation memory**, because those three pieces turn a chat box into an action engine.`,
+      `- **Learning RAG / LLMs:** Build a tiny loop first: *chunk text → retrieve top matches → answer grounded strictly in context*.`,
       ``,
-      `Want me to add a focused 30-minute practice task for this to your schedule?`,
+      `Want me to add a focused 45-minute starter session to tomorrow's schedule?`,
     ].join('\n');
   }
 
-  const lines: string[] = [];
-  lines.push(
-    isTelugu
-      ? `Hey ${firstName}! Mee workspace lo unna real details base chesukoni naa suggestion idigo:`
-      : `Hey ${firstName}, glad you reached out! Based on what's currently in your NEXUS workspace, here is how I'd suggest approaching this:`
-  );
-  lines.push('');
-
-  const summaryBullets: string[] = [];
-  if (ctx.profile.dailyFocus) summaryBullets.push(`- **Current Focus:** ${ctx.profile.dailyFocus}`);
-  if (ctx.courses.length > 0) {
-    const active = ctx.courses.filter((c) => c.status !== 'completed');
-    summaryBullets.push(
-      `- **Courses:** ${active.length > 0 ? active.slice(0, 3).map((c) => `${c.title} (${c.completionPct}%)`).join(', ') : `${ctx.courses.length} completed`}`
-    );
-  }
-  if (ctx.skills.length > 0 && ctx.weaknessesAndGaps.length > 0) {
-    summaryBullets.push(`- **Skills to sharpen next:** ${ctx.weaknessesAndGaps.slice(0, 3).join('; ')}`);
-  }
-  if (ctx.projects.length > 0) {
-    summaryBullets.push(`- **Active Projects:** ${ctx.projects.slice(0, 3).map((p) => `${p.title} (${p.stage}, ${p.progressPct}%)`).join(', ')}`);
-  }
-  if (summaryBullets.length > 0) {
-    lines.push(summaryBullets.join('\n'));
-    lines.push('');
-  }
-
   if (mode === 'ece_technical' || /vlsi|esp32|pcb|verilog|embedded|tinyml|ece/i.test(lower)) {
-    lines.push(
-      `For your **ECE + AI track**, pick one concrete hardware-software bridge right now—like running TinyML on ESP32 or writing a clean Verilog testbench—and ship a small working simulation before adding complexity.`
-    );
-  } else if (mode === 'career_industry' || /intern|resume|linkedin|interview|career|job/i.test(lower)) {
-    lines.push(
-      `For **career & internships**, focus on 2–3 well-documented projects that show real problem-solving, keep your resume tailored for AI vs Embedded roles, and reach out warmly to engineers whose work genuinely interests you.`
-    );
-  } else if (mode === 'project_dev' || /project|hackathon|workshop|build/i.test(lower)) {
-    lines.push(
-      `To move faster on **projects & hackathons**, lock in one clear user problem first, break it into 2–3 small milestones, and finish an end-to-end working demo early.`
-    );
-  } else {
-    lines.push(
-      `Take it one step at a time—consistent 30–45 minute hands-on blocks beat long unfocused sessions. Tell me what you want to work on next and I can schedule it or help walk through the concepts with you!`
-    );
+    const gapNote =
+      ctx.weaknessesAndGaps.length > 0
+        ? ` Keeping your current focus gaps in mind (${ctx.weaknessesAndGaps.slice(0, 2).join(', ')}), picking one concrete exercise is ideal.`
+        : '';
+    return `For your **ECE + AI track**, pick one focused hardware-software bridge right now—like running TinyML on ESP32 or writing a clean Verilog testbench—and verify it end-to-end.${gapNote} What exact topic or bug are you working through?`;
   }
 
-  return lines.join('\n');
+  return isTelugu
+    ? `Sure ${firstName}, nenu help chestanu. Meeru exact ga ee topic gurinchi matladali anukuntunnaro cheppandi — AI concepts, ECE/VLSI, projects, leda study plan edaina ok.`
+    : `I'm ready to help, ${firstName}. Ask me about any technical concept, brainstorm a project idea, or tell me what you'd like to plan or update today.`;
 }
 
 export async function generateLinkedInDraft(params: {
@@ -394,7 +472,7 @@ export async function generateLinkedInDraft(params: {
   ].join('\n');
 
   const llm = await generateFreeLlmText({ userMessage: prompt, temperature: 0.65, maxTokens: 300 });
-  if (llm) return { draft: llm.text, providerUsed: llm.providerUsed };
+  if (llm?.ok && llm.text) return { draft: llm.text, providerUsed: llm.providerUsed };
 
   const draft = [
     `Hi ${contact.name},`,
@@ -433,7 +511,7 @@ export async function generateReviewAnalysis(params: {
   ].join('\n\n');
 
   const llm = await generateFreeLlmText({ userMessage: prompt, temperature: 0.5, maxTokens: 700 });
-  if (llm) return { analysis: llm.text, providerUsed: llm.providerUsed };
+  if (llm?.ok && llm.text) return { analysis: llm.text, providerUsed: llm.providerUsed };
 
   const m = params.metricsSummary as Record<string, any>;
   const analysis = [

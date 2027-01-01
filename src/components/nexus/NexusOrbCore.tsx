@@ -1,7 +1,7 @@
 import React from 'react';
 import { motion } from 'framer-motion';
 
-export type NexusAgentState = 'IDLE' | 'LISTENING' | 'THINKING' | 'EXECUTING' | 'SPEAKING' | 'ERROR';
+export type NexusAgentState = 'IDLE' | 'LISTENING' | 'PROCESSING' | 'THINKING' | 'EXECUTING' | 'SPEAKING' | 'ERROR';
 
 const STATE_STYLES: Record<
   NexusAgentState,
@@ -18,6 +18,12 @@ const STATE_STYLES: Record<
     badge: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50',
     label: 'LISTENING',
     glow: 'shadow-[0_0_65px_rgba(16,185,129,0.45)]',
+  },
+  PROCESSING: {
+    ring: 'border-sky-400/80',
+    badge: 'bg-sky-500/20 text-sky-300 border-sky-400/50',
+    label: 'PROCESSING',
+    glow: 'shadow-[0_0_55px_rgba(56,189,248,0.4)]',
   },
   THINKING: {
     ring: 'border-blue-400/80',
@@ -68,7 +74,7 @@ export function NexusOrbCore({
         {/* Outer rotating orbital ring */}
         <motion.div
           animate={{ rotate: 360 }}
-          transition={{ repeat: Infinity, duration: state === 'THINKING' || state === 'EXECUTING' ? 5 : 18, ease: 'linear' }}
+          transition={{ repeat: Infinity, duration: state === 'THINKING' || state === 'EXECUTING' || state === 'PROCESSING' ? 5 : 18, ease: 'linear' }}
           className={`absolute inset-0 rounded-full border border-dashed ${style.ring} opacity-60`}
         />
 
@@ -109,7 +115,7 @@ export function NexusOrbCore({
               ? Math.max(18, Math.min(100, 22 + audioLevel * 85 * envelope + ((idx % 3) * 8)))
               : state === 'SPEAKING'
               ? Math.max(20, 35 + ((idx * 17) % 55) * envelope)
-              : state === 'THINKING' || state === 'EXECUTING'
+              : state === 'THINKING' || state === 'EXECUTING' || state === 'PROCESSING'
               ? Math.max(18, 28 + ((idx * 11) % 35) * envelope)
               : Math.max(14, 20 * envelope);
 

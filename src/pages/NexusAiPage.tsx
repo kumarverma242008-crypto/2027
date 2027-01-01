@@ -21,6 +21,8 @@ import {
   X,
   Globe,
   Cpu,
+  Pencil,
+  Check,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
@@ -186,8 +188,13 @@ export function NexusAiPage() {
   const [memories, setMemories] = useState<AgentMemoryItem[]>([]);
   const [memoryDraft, setMemoryDraft] = useState('');
   const [memoryCat, setMemoryCat] = useState<'profile' | 'activity' | 'conversation'>('profile');
+  const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
+  const [editingMemoryText, setEditingMemoryText] = useState('');
+  const [clearConfirmPending, setClearConfirmPending] = useState(false);
 
   const endRef = useRef<HTMLDivElement>(null);
+  const inFlightRef = useRef(false);
+  const lastVoiceRef = useRef<{ text: string; ts: number }>({ text: '', ts: 0 });
   const speechCaps = getSpeechCapabilities();
 
   const loadHubOnly = useCallback(async () => {
@@ -240,11 +247,21 @@ export function NexusAiPage() {
 
   const sendMessageToAgent = async (
     text: string,
-    opts?: { confirmedAction?: { tool: string; args?: Record<string, any> } }
+    opts?: { confirmedAction?: { tool: string; args?: Record<string, any> }; fromVoice?: boolean }
   ) => {
     const clean = text.trim();
     if (!clean && !opts?.confirmedAction) return;
+    if (inFlightRef.current) return;
 
+    if (opts?.fromVoice && clean) {
+      const nowTs = Date.now();
+      if (lastVoiceRef.current.text === clean.toLowerCase() && nowTs - lastVoiceRef.current.ts < 2500) {
+        return;
+      }
+      lastVoiceRef.current = { text: clean.toLowerCase(), ts: nowTs };
+    }
+
+    inFlightRef.current = true;
     setStatusError('');
     speechEngine.stopSpeaking();
 
@@ -262,12 +279,21 @@ export function NexusAiPage() {
         requiresConfirmation?: AgentConfirmationPayload;
         proactiveSuggestions?: ProactiveSuggestion[];
         providerUsed: string;
+        fallbackNotice?: string;
       }>('/api/agent/chat', {
         message: clean,
         language,
         mode: 'project_dev',
         confirmedAction: opts?.confirmedAction,
       });
+
+      if (opts?.confirmedAction?.tool === 'clear_conversation_history') {
+        setMessages([]);
+      }
+
+      if (res.fallbackNotice) {
+        setStatusError(res.fallbackNotice);
+      }
 
       if (res.actions && res.actions.length > 0) {
         setAgentState('EXECUTING');
@@ -296,26 +322,28 @@ export function NexusAiPage() {
 
       if (voiceReplyEnabled && speechCaps.ttsSupported && !res.navigationRoute) {
         setAgentState('SPEAKING');
-        speechEngine.speak(res.reply, (res.language as SpeechLangSetting) || language, {
+        const startedSpeech = speechEngine.speak(res.reply, (res.language as SpeechLangSetting) || language, {
           onStart: () => setAgentState('SPEAKING'),
           onEnd: () => setAgentState('IDLE'),
           onError: () => setAgentState('IDLE'),
         });
+        if (!startedSpeech) setAgentState('IDLE');
       } else {
         setAgentState('IDLE');
       }
     } catch (err: any) {
       setAgentState('ERROR');
       setStatusError(err?.message || 'NEXUS AI request failed.');
+    } finally {
+      inFlightRef.current = false;
     }
   };
 
   const toggleMic = () => {
     if (agentState === 'LISTENING') {
       speechEngine.stopListening();
-      setAgentState('IDLE');
+      setAgentState('PROCESSING');
       setAudioLevel(0);
-      setInterimText('');
       return;
     }
 
@@ -326,28 +354,24 @@ export function NexusAiPage() {
     setStatusError('');
     setInputMode('voice');
     setInterimText('');
-    let capturedFinal = '';
 
     const started = speechEngine.startListening(language, {
       onInterim: (t) => setInterimText(t),
-      onFinal: (t) => {
-        capturedFinal = t;
-        setInterimText(t);
-      },
+      onFinal: (t) => setInterimText(t),
       onAudioLevel: (lvl) => setAudioLevel(lvl),
       onError: (msg) => {
         setStatusError(msg);
         setAgentState('ERROR');
         setAudioLevel(0);
       },
-      onEnd: () => {
+      onEnd: (resolvedTranscript) => {
         setAudioLevel(0);
-        const toSend = capturedFinal.trim();
         setInterimText('');
-        if (toSend) {
-          void sendMessageToAgent(toSend);
+        if (resolvedTranscript) {
+          setAgentState('PROCESSING');
+          void sendMessageToAgent(resolvedTranscript, { fromVoice: true });
         } else {
-          setAgentState((prev) => (prev === 'LISTENING' ? 'IDLE' : prev));
+          setAgentState((prev) => (prev === 'LISTENING' || prev === 'PROCESSING' ? 'IDLE' : prev));
         }
       },
     });
@@ -392,6 +416,22 @@ export function NexusAiPage() {
   const removeMemory = async (id: string) => {
     await api.delete(`/api/agent/memory/${id}`);
     loadMemory();
+  };
+
+  const saveEditedMemory = async (id: string) => {
+    const clean = editingMemoryText.trim();
+    if (clean.length < 2) return;
+    await api.patch(`/api/agent/memory/${id}`, { content: clean });
+    setEditingMemoryId(null);
+    setEditingMemoryText('');
+    loadMemory();
+  };
+
+  const confirmClearHistory = async () => {
+    await api.delete('/api/agent/history');
+    setMessages([]);
+    setClearConfirmPending(false);
+    loadHubOnly();
   };
 
   const firstName = user?.fullName?.split(' ')[0] || 'Engineer';
@@ -881,32 +921,91 @@ export function NexusAiPage() {
                     key={m.id}
                     className="flex items-start justify-between gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 mb-1">
                         <Badge variant={m.category === 'profile' ? 'cyan' : m.category === 'activity' ? 'emerald' : 'violet'}>
                           {m.category}
                         </Badge>
                         <span className="text-[10px] font-mono text-slate-500">{m.created_at.slice(0, 10)}</span>
                       </div>
-                      <div className="text-xs text-slate-800 dark:text-slate-100">{m.content}</div>
+                      {editingMemoryId === m.id ? (
+                        <div className="flex gap-2 mt-1">
+                          <input
+                            value={editingMemoryText}
+                            onChange={(e) => setEditingMemoryText(e.target.value)}
+                            className={`${inputClass} flex-1 text-xs py-1`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void saveEditedMemory(m.id)}
+                            aria-label="Save edited memory"
+                            className="p-1.5 rounded-lg bg-emerald-500/20 text-emerald-500 hover:bg-emerald-500/30"
+                          >
+                            <Check className="w-4 h-4" />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="text-xs text-slate-800 dark:text-slate-100">{m.content}</div>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => removeMemory(m.id)}
-                      aria-label="Delete memory"
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 shrink-0"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingMemoryId(m.id);
+                          setEditingMemoryText(m.content);
+                        }}
+                        aria-label="Edit memory"
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-cyan-400"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeMemory(m.id)}
+                        aria-label="Delete memory"
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
                 ))
               )}
             </div>
 
-            <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800">
-              <span className="text-xs text-slate-500">
-                Proactive Insights: {hub?.proactiveSuggestionsEnabled ? 'Enabled' : 'Disabled'}
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-500">
+                  Proactive Insights: {hub?.proactiveSuggestionsEnabled ? 'Enabled' : 'Disabled'}
+                </span>
+                {clearConfirmPending ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void confirmClearHistory()}
+                      className="px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-500/40 text-xs font-semibold text-rose-400"
+                    >
+                      Confirm Clear Chat
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setClearConfirmPending(false)}
+                      className="px-2 py-1 rounded-lg text-xs text-slate-400 hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setClearConfirmPending(true)}
+                    className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-xs text-slate-500 hover:text-rose-400"
+                  >
+                    Clear Chat History
+                  </button>
+                )}
+              </div>
               <button type="button" onClick={toggleProactive} className={btnSecondary}>
                 {hub?.proactiveSuggestionsEnabled ? 'Disable Proactive Insights' : 'Enable Proactive Insights'}
               </button>
