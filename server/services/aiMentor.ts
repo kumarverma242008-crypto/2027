@@ -152,39 +152,88 @@ export function getGeminiModelCandidates(): string[] {
   );
 }
 
-export async function callOpenAiCompatibleChat(opts: {
-  endpoint: string;
-  apiKey: string;
-  model: string;
-  systemPrompt: string;
-  history: { role: 'user' | 'assistant'; content: string }[];
+export async function generateFreeLlmText(opts: {
+  systemPrompt?: string;
+  history?: { role: 'user' | 'assistant'; content: string }[];
   userMessage: string;
-  temperature: number;
-}): Promise<string | null> {
-  const res = await fetch(opts.endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${opts.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: opts.model,
-      messages: [
-        { role: 'system', content: opts.systemPrompt },
-        ...opts.history.slice(-12).map((m) => ({
-          role: m.role,
-          content: m.content,
-        })),
+  temperature?: number;
+  maxTokens?: number;
+}): Promise<{ text: string; providerUsed: string } | null> {
+  const temperature = opts.temperature ?? 0.6;
+  const maxTokens = opts.maxTokens ?? 1400;
+  const history = opts.history || [];
+
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (geminiKey) {
+    const contents = [
+      ...history.slice(-12).map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      })),
+      { role: 'user', parts: [{ text: opts.userMessage }] },
+    ];
+    for (const model of getGeminiModelCandidates()) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+        const body: Record<string, unknown> = {
+          contents,
+          generationConfig: { temperature, maxOutputTokens: maxTokens },
+        };
+        if (opts.systemPrompt) {
+          body.systemInstruction = { parts: [{ text: opts.systemPrompt }] };
+        }
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (!response.ok) continue;
+        const data = (await response.json()) as any;
+        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (text && typeof text === 'string' && text.trim()) {
+          return { text: text.trim(), providerUsed: `gemini:${model}` };
+        }
+      } catch (err) {
+        console.error(`Free Gemini (${model}) call failed, trying next candidate:`, err);
+      }
+    }
+  }
+
+  const groqKey = process.env.GROQ_API_KEY?.trim();
+  if (groqKey) {
+    const groqModel = process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile';
+    try {
+      const messages = [
+        ...(opts.systemPrompt ? [{ role: 'system', content: opts.systemPrompt }] : []),
+        ...history.slice(-12).map((m) => ({ role: m.role, content: m.content })),
         { role: 'user', content: opts.userMessage },
-      ],
-      temperature: opts.temperature,
-      max_tokens: 1400,
-    }),
-  });
-  if (!res.ok) return null;
-  const data = (await res.json()) as any;
-  const text = data?.choices?.[0]?.message?.content;
-  return typeof text === 'string' && text.trim() ? text.trim() : null;
+      ];
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${groqKey}`,
+        },
+        body: JSON.stringify({
+          model: groqModel,
+          messages,
+          temperature,
+          max_tokens: maxTokens,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        const text = data?.choices?.[0]?.message?.content;
+        if (typeof text === 'string' && text.trim()) {
+          return { text: text.trim(), providerUsed: `groq:${groqModel}` };
+        }
+      }
+    } catch (err) {
+      console.error('Free Groq call failed, falling back to local context engine:', err);
+    }
+  }
+
+  return null;
 }
 
 export async function generateMentorReply(params: {
@@ -206,75 +255,15 @@ export async function generateMentorReply(params: {
     JSON.stringify(context, null, 2),
   ].join('\n');
 
-  const geminiKey = process.env.GEMINI_API_KEY?.trim();
-  if (geminiKey) {
-    const contents = [
-      ...params.history.slice(-12).map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
-      })),
-      { role: 'user', parts: [{ text: params.userMessage }] },
-    ];
-    for (const model of getGeminiModelCandidates()) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents,
-            generationConfig: { temperature: 0.6, maxOutputTokens: 1400 },
-          }),
-        });
-        if (!response.ok) continue;
-        const data = (await response.json()) as any;
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text && typeof text === 'string') {
-          return { reply: text.trim(), providerUsed: `gemini:${model}`, context };
-        }
-      } catch (err) {
-        console.error(`Gemini (${model}) call failed, trying next candidate:`, err);
-      }
-    }
-  }
-
-  const openAiTargets = [
-    process.env.GROQ_API_KEY?.trim()
-      ? {
-          endpoint: 'https://api.groq.com/openai/v1/chat/completions',
-          apiKey: process.env.GROQ_API_KEY.trim(),
-          model: process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile',
-          label: 'groq',
-        }
-      : null,
-    (process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN)?.trim()
-      ? {
-          endpoint: 'https://ai-gateway.vercel.sh/v1/chat/completions',
-          apiKey: (process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN)!.trim(),
-          model: process.env.AI_GATEWAY_MODEL?.trim() || 'google/gemini-2.5-flash',
-          label: 'ai-gateway',
-        }
-      : null,
-  ].filter(Boolean) as { endpoint: string; apiKey: string; model: string; label: string }[];
-
-  for (const target of openAiTargets) {
-    try {
-      const text = await callOpenAiCompatibleChat({
-        endpoint: target.endpoint,
-        apiKey: target.apiKey,
-        model: target.model,
-        systemPrompt,
-        history: params.history,
-        userMessage: params.userMessage,
-        temperature: 0.6,
-      });
-      if (text) {
-        return { reply: text, providerUsed: `${target.label}:${target.model}`, context };
-      }
-    } catch (err) {
-      console.error(`${target.label} mentor call failed, trying next fallback:`, err);
-    }
+  const llm = await generateFreeLlmText({
+    systemPrompt,
+    history: params.history,
+    userMessage: params.userMessage,
+    temperature: 0.6,
+    maxTokens: 1400,
+  });
+  if (llm) {
+    return { reply: llm.text, providerUsed: llm.providerUsed, context };
   }
 
   const reply = buildGroundedLocalMentorReply(params.mode, params.userMessage, context);
@@ -396,36 +385,16 @@ export async function generateLinkedInDraft(params: {
     ? `I am currently building "${topProject.title}" (${topProject.stage} stage) combining ${topProject.aiIntegration || 'AI'} and ${topProject.eceIntegration || 'Electronics Engineering'}.`
     : `I am an ${ctx.profile.branch || 'Electronics & Communication Engineering'} student focusing on practical AI and hardware integration.`;
 
-  const geminiKey = process.env.GEMINI_API_KEY?.trim();
-  if (geminiKey) {
-    try {
-      const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
-      const prompt = [
-        `Draft a concise, respectful, authentic LinkedIn message (under 110 words) from ${ctx.userName} to ${contact.name} (${contact.designation} at ${contact.company}).`,
-        `How connected: ${contact.how_connected || 'Professional interest in their work'}.`,
-        `Purpose: ${params.purpose || 'Meaningful follow-up and learning from their engineering/leadership journey'}.`,
-        `Sender real context: ${projectLine}`,
-        `Rules: No flattery or spammy templates, no automated outreach tone, sound sincere and specific.`,
-      ].join('\n');
+  const prompt = [
+    `Draft a concise, respectful, authentic LinkedIn message (under 110 words) from ${ctx.userName} to ${contact.name} (${contact.designation} at ${contact.company}).`,
+    `How connected: ${contact.how_connected || 'Professional interest in their work'}.`,
+    `Purpose: ${params.purpose || 'Meaningful follow-up and learning from their engineering/leadership journey'}.`,
+    `Sender real context: ${projectLine}`,
+    `Rules: No flattery or spammy templates, no automated outreach tone, sound sincere and specific.`,
+  ].join('\n');
 
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.65, maxOutputTokens: 300 },
-        }),
-      });
-      if (response.ok) {
-        const data = (await response.json()) as any;
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) return { draft: text.trim(), providerUsed: `gemini:${model}` };
-      }
-    } catch {
-      // fallback
-    }
-  }
+  const llm = await generateFreeLlmText({ userMessage: prompt, temperature: 0.65, maxTokens: 300 });
+  if (llm) return { draft: llm.text, providerUsed: llm.providerUsed };
 
   const draft = [
     `Hi ${contact.name},`,
@@ -456,36 +425,15 @@ export async function generateReviewAnalysis(params: {
   userReflection: string;
 }): Promise<{ analysis: string; providerUsed: string }> {
   const ctx = await buildMentorContext(params.userId);
-  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  const prompt = [
+    `Analyze ${ctx.userName}'s ${params.periodLabel} performance in NEXUS 2027 based strictly on these recorded metrics and reflections:`,
+    `METRICS: ${JSON.stringify(params.metricsSummary)}`,
+    `REFLECTION: ${params.userReflection}`,
+    `Provide: 1) Honest strengths observed, 2) Key bottleneck or gap, 3) 3 concrete, realistic recommendations for the next period.`,
+  ].join('\n\n');
 
-  if (geminiKey) {
-    try {
-      const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
-      const prompt = [
-        `Analyze ${ctx.userName}'s ${params.periodLabel} performance in NEXUS 2027 based strictly on these recorded metrics and reflections:`,
-        `METRICS: ${JSON.stringify(params.metricsSummary)}`,
-        `REFLECTION: ${params.userReflection}`,
-        `Provide: 1) Honest strengths observed, 2) Key bottleneck or gap, 3) 3 concrete, realistic recommendations for the next period.`,
-      ].join('\n\n');
-
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.5, maxOutputTokens: 700 },
-        }),
-      });
-      if (response.ok) {
-        const data = (await response.json()) as any;
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) return { analysis: text.trim(), providerUsed: `gemini:${model}` };
-      }
-    } catch {
-      // fallback
-    }
-  }
+  const llm = await generateFreeLlmText({ userMessage: prompt, temperature: 0.5, maxTokens: 700 });
+  if (llm) return { analysis: llm.text, providerUsed: llm.providerUsed };
 
   const m = params.metricsSummary as Record<string, any>;
   const analysis = [

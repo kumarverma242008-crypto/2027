@@ -1,7 +1,7 @@
 import { dbAll, dbGet, dbRun } from '../db/database.js';
 import { generateId } from '../utils/crypto.js';
 import { computeUserAnalytics } from './analytics.js';
-import { buildMentorContext } from './aiMentor.js';
+import { buildMentorContext, generateFreeLlmText } from './aiMentor.js';
 
 export type DigestType = 'morning' | 'evening';
 
@@ -287,39 +287,19 @@ async function generateEveningAnalysis(input: {
   problemsFaced: string;
   topGap: string;
 }): Promise<string[]> {
-  const geminiKey = process.env.GEMINI_API_KEY?.trim();
-  if (geminiKey) {
-    try {
-      const model = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
-      const prompt = [
-        `Provide a crisp 4-bullet evening daily work analysis for ${input.userName} on ${input.localDate} based ONLY on these real metrics:`,
-        JSON.stringify(input),
-        `Return 4 short plain-text bullet lines (no markdown symbols).`,
-      ].join('\n');
+  const prompt = [
+    `Provide a crisp 4-bullet evening daily work analysis for ${input.userName} on ${input.localDate} based ONLY on these real metrics:`,
+    JSON.stringify(input),
+    `Return 4 short plain-text bullet lines (no markdown symbols).`,
+  ].join('\n');
 
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.5, maxOutputTokens: 350 },
-        }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as any;
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) {
-          const lines = String(text)
-            .split('\n')
-            .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())
-            .filter(Boolean);
-          if (lines.length > 0) return lines.slice(0, 5);
-        }
-      }
-    } catch {
-      // fallback
-    }
+  const llm = await generateFreeLlmText({ userMessage: prompt, temperature: 0.5, maxTokens: 350 });
+  if (llm) {
+    const lines = llm.text
+      .split('\n')
+      .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())
+      .filter(Boolean);
+    if (lines.length > 0) return lines.slice(0, 5);
   }
 
   const bullets: string[] = [];
